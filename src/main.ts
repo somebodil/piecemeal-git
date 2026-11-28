@@ -5,6 +5,7 @@ import { parsePack } from "./git/pack.ts";
 import { fetchPack, remoteOf } from "./git/protocol.ts";
 import { CancelledError, type Entry, type LocalChange, localChanges, type Progress, revert, sync, type SyncOptions, type SyncResult } from "./git/sync.ts";
 import { ObsidianFs, obsidianHttp } from "./platform/obsidian.ts";
+import { PluginPause } from "./platform/plugins.ts";
 import { AskModal } from "./ui/ask.ts";
 import { ConfirmModal } from "./ui/confirm.ts";
 import { DiffModal } from "./ui/diff.ts";
@@ -365,9 +366,11 @@ export default class PiecemealGitPlugin extends Plugin {
     }
   }
 
-  /** Tells what a sync did. One that left something to look at stays until it is closed, and opens the list. */
-  private tell(result: SyncResult, unasked: boolean): void {
-    const again = restart(result, this.app.vault.configDir);
+  /**
+   * Tells what a sync did. One that left something to look at stays until it is closed, and opens the list.
+   * @param again what asks to open Obsidian again, if anything
+   */
+  private tell(result: SyncResult, unasked: boolean, again: string[]): void {
     const calm = [headline(result), ...notes(result), ...again];
     const toLookAt = concerns(result);
     const taken = result.downloaded.length + result.deletedHere.length + result.merged.length;
@@ -582,13 +585,24 @@ export default class PiecemealGitPlugin extends Plugin {
     }).open();
   }
 
+  /** Turns off, while files of the vault are written, the plugins whose files they are. */
+  private pause(): PluginPause {
+    return new PluginPause(this.app, this.manifest.id, this.app.vault.configDir);
+  }
+
   /** Writes a file of the vault in place of what it holds. What it held goes where Obsidian puts files that are deleted, where it has a place for it. */
   private async put(path: string, data: Uint8Array): Promise<void> {
     const { fs } = this.common();
-    if ((await fs.stat(path)) !== null) {
-      await fs.discard?.(path);
+    const pause = this.pause();
+    await pause.pause([path]);
+    try {
+      if ((await fs.stat(path)) !== null) {
+        await fs.discard?.(path);
+      }
+      await fs.write(path, data);
+    } finally {
+      await pause.resume();
     }
-    await fs.write(path, data);
     this.changedSince();
   }
 
@@ -618,8 +632,9 @@ export default class PiecemealGitPlugin extends Plugin {
     // What was said of a try that failed holds no more once another one is made
     this.revertFailed?.hide();
     this.revertFailed = null;
+    const pause = this.pause();
     try {
-      const { reverted, left } = await revert(this.common().options, changes);
+      const { reverted, left } = await revert({ ...this.common().options, beforeWrite: pause.pause }, changes);
       const said = [`Reverted ${reverted.length === 1 ? reverted[0] : `${reverted.length} files`}.`];
       if (left.length > 0) {
         said.push(`Left as it is, too large to be had back in one piece: ${list(left)}.`);
@@ -630,6 +645,7 @@ export default class PiecemealGitPlugin extends Plugin {
       this.revertFailed = new Notice(`The files could not be reverted. ${explain(error)}`, 0);
       return false;
     } finally {
+      await pause.resume();
       this.changedSince();
       void this.look();
     }
@@ -764,10 +780,12 @@ export default class PiecemealGitPlugin extends Plugin {
     let held = false;
     /** When the notice and the icon last said how far the sync is */
     let shownAt = 0;
+    const pause = this.pause();
     try {
       const { fs, options } = this.common();
       const result = await sync({
         ...options,
+        beforeWrite: pause.pause,
         onProgress: (progress) => {
           this.progress = progress;
           // Told for every file. What is shown follows a few times a second, which is all that an eye takes in.
@@ -793,7 +811,7 @@ export default class PiecemealGitPlugin extends Plugin {
           }
           return go;
         },
-      });
+      }).finally(() => pause.resume());
       this.rewritten += fs.rewritten;
       this.lastResult = result;
       // A file that stays as it is because the version of the repository is too large to come can be one that was changed here
@@ -806,16 +824,17 @@ export default class PiecemealGitPlugin extends Plugin {
         this.changedSince();
       }
       await this.stayOn(result);
+      const again = restart(result, this.app.vault.configDir, (path) => pause.unread(path));
       const toLookAt = concerns(result);
       this.last = {
         at: Date.now(),
         ok: true,
-        text: [headline(result), ...notes(result), ...restart(result, this.app.vault.configDir), ...toLookAt].join(" "),
+        text: [headline(result), ...notes(result), ...again, ...toLookAt].join(" "),
         attention: toLookAt.length > 0,
       };
       this.failedUnasked = false;
       waiting?.hide();
-      this.tell(result, unasked);
+      this.tell(result, unasked, again);
       return result;
     } catch (error) {
       waiting?.hide();

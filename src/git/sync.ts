@@ -125,6 +125,18 @@ export interface SyncOptions {
    * about to do. False stops the sync there, with a `CancelledError`.
    */
   confirm?: (plan: Plan) => Promise<boolean>;
+  /**
+   * Told, once and before any of them is touched, the paths of the files of
+   * the vault that the sync may write anew or remove: what comes from the
+   * remote, what goes, and what both sides changed. That is after `confirm`,
+   * and before anything is sent. A program that holds what one of these
+   * files says in mind can let go of it here, and read it again when the
+   * sync is done: what it wrote from mind in between would undo what came.
+   * Not told where there are none. A sync that starts over, because another
+   * device sent something, tells it again. `revert` tells it too, of the
+   * files that it puts back.
+   */
+  beforeWrite?: (paths: string[]) => Promise<void>;
   now?: () => Date;
   log?: (message: string) => void;
   /**
@@ -630,6 +642,10 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
   }
   await flush();
 
+  const touching = changes.filter((change) => !left.includes(change.path)).map((change) => change.path);
+  if (touching.length > 0) {
+    await options.beforeWrite?.(touching);
+  }
   const emptied = new Set<string>();
   for (const change of changes) {
     if (change.before === null) {
@@ -1566,6 +1582,17 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     };
     if (!(await options.confirm(plan))) {
       throw new CancelledError();
+    }
+  }
+  if (options.beforeWrite !== undefined) {
+    const touching = new Set([
+      ...downloads.map((item) => item.path),
+      ...removeHere.filter((path) => !absent.has(path)),
+      ...bothChanged.map((item) => item.path),
+      ...unmerged.map((item) => item.path),
+    ]);
+    if (touching.size > 0) {
+      await options.beforeWrite([...touching]);
     }
   }
 

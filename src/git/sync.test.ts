@@ -797,6 +797,52 @@ describe("sync", () => {
     assert.equal(w.readPhone("a.md"), "a, changed again\n");
   });
 
+  it("tells what it is about to write or remove in the vault before it touches any of it, and before it sends", async () => {
+    const w = setup({ "a.md": "a\n", "b.md": "b\n", "c.md": "c\n", "d.md": "one\ntwo\nthree\nfour\nfive\n" });
+    const told: { paths: string[]; vault: (string | null)[]; log: string[] }[] = [];
+    const beforeWrite = (paths: string[]): Promise<void> => {
+      told.push({ paths: [...paths].sort(), vault: ["a.md", "b.md", "c.md", "d.md"].map((file) => w.readPhone(file)), log: w.log() });
+      return Promise.resolve();
+    };
+    await w.syncPhone({ beforeWrite });
+    assert.deepEqual(told, [{ paths: ["a.md", "b.md", "c.md", "d.md"], vault: [null, null, null, null], log: ["first"] }]);
+
+    // Nothing to write: nothing is told, also where something is sent
+    told.length = 0;
+    await w.syncPhone({ beforeWrite });
+    w.writePhone("a.md", "a, changed on the phone\n");
+    await w.syncPhone({ beforeWrite });
+    assert.equal(told.length, 0);
+
+    // What comes, what goes and what both changed, while the vault holds what it held and nothing is sent yet
+    w.pullPc();
+    w.writePc("b.md", "b, changed on the computer\n");
+    unlinkSync(path.join(w.pcDir, "c.md"));
+    w.writePc("d.md", "one, from the computer\ntwo\nthree\nfour\nfive\n");
+    w.pushPc();
+    w.writePhone("d.md", "one\ntwo\nthree\nfour\nfive, from the phone\n");
+    const result = await w.syncPhone({ beforeWrite });
+    assert.deepEqual(told, [
+      {
+        paths: ["b.md", "c.md", "d.md"],
+        vault: ["a, changed on the phone\n", "b\n", "c\n", "one\ntwo\nthree\nfour\nfive, from the phone\n"],
+        log: ["from the computer", "from the phone", "first"],
+      },
+    ]);
+    assert.deepEqual([result.downloaded, result.deletedHere, result.merged], [["b.md"], ["c.md"], ["d.md"]]);
+    assert.equal(w.readPhone("d.md"), "one, from the computer\ntwo\nthree\nfour\nfive, from the phone\n");
+
+    // Reverting tells it of the files that it puts back, before it touches them
+    told.length = 0;
+    w.writePhone("b.md", "b, changed again\n");
+    await revert(w.options({ beforeWrite }), (await w.changesPhone()).changes);
+    assert.deepEqual(
+      told.map((item) => [item.paths, item.vault[1]]),
+      [[["b.md"], "b, changed again\n"]],
+    );
+    assert.equal(w.readPhone("b.md"), "b, changed on the computer\n");
+  });
+
   it("leaves out what git keeps in a folder of the vault, as it does at the top", async () => {
     const w = setup({ "a.md": "a\n", "project/readme.md": "a project\n" });
     await w.syncPhone();

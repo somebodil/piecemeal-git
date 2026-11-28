@@ -86,13 +86,14 @@ export class ObsidianFs implements Fs {
     if (dir === "" || (await this.adapter.stat(dir))?.type !== "folder") {
       return;
     }
-    // The adapter of Android removes a folder with all that is in it, whatever
-    // it is told, so the look into the folder is what keeps a file in it
+    // The adapter of a phone removes a folder with all that is in it, whatever it is told, and
+    // the one of a computer removes no folder at all, not even an empty one, unless it is told
+    // to take what is in it too. So the look into the folder is what keeps a file in it.
     const listed = await this.adapter.list(dir);
     if (listed.files.length > 0 || listed.folders.length > 0) {
       return;
     }
-    await this.adapter.rmdir(dir, false);
+    await this.adapter.rmdir(dir, true);
     this.made.delete(dir);
   }
 

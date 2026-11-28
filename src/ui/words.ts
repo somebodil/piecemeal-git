@@ -60,12 +60,14 @@ export function notes(result: SyncResult): string[] {
 
 /**
  * What to say after a sync that took settings of Obsidian or of a plugin, or
- * the code of a plugin: Obsidian read them when it started, and goes on with
- * what it read.
+ * the code of a plugin, that what runs read when Obsidian started and not
+ * since: it goes on with what it read.
  * @param configDir the folder in which Obsidian keeps its settings
+ * @param unread true for a file of that folder that what runs has not read
+ *   since the sync took it. Without it, every file there.
  */
-export function restart(result: SyncResult, configDir: string): string[] {
-  const settings = [...result.downloaded, ...result.merged, ...result.deletedHere].some((path) => path.startsWith(`${configDir}/`));
+export function restart(result: SyncResult, configDir: string, unread: (path: string) => boolean = () => true): string[] {
+  const settings = [...result.downloaded, ...result.merged, ...result.deletedHere].some((path) => path.startsWith(`${configDir}/`) && unread(path));
   return settings ? ["Settings of Obsidian came with it. Close Obsidian and open it again, so that it reads them."] : [];
 }
 

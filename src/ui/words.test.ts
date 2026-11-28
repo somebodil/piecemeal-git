@@ -115,5 +115,9 @@ describe("the words of the plugin", () => {
     assert.equal(restart(result({ downloaded: [".obsidian/app.json"] }), ".obsidian").length, 1);
     assert.equal(restart(result({ deletedHere: ["config/plugins/x/main.js"] }), "config").length, 1);
     assert.deepEqual(restart(result({ uploaded: [".obsidian/app.json"] }), ".obsidian"), []);
+    // What has been read again since the sync took it asks for nothing
+    const unread = (path: string): boolean => !path.startsWith(".obsidian/plugins/x/");
+    assert.deepEqual(restart(result({ downloaded: [".obsidian/plugins/x/data.json"], deletedHere: [".obsidian/plugins/x/old.js"] }), ".obsidian", unread), []);
+    assert.equal(restart(result({ downloaded: [".obsidian/plugins/x/data.json"], merged: [".obsidian/plugins/y/data.json"] }), ".obsidian", unread).length, 1);
   });
 });
