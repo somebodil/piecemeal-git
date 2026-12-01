@@ -1,15 +1,16 @@
 import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TFile, type WorkspaceLeaf } from "obsidian";
 import { VerifiedFs } from "./git/fs.ts";
 import { githubChangedAt, githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
+import { objectId } from "./git/objects.ts";
 import { parsePack } from "./git/pack.ts";
 import { fetchPack, remoteOf } from "./git/protocol.ts";
-import { CancelledError, type Entry, type LocalChange, localChanges, type Progress, revert, sync, type SyncOptions, type SyncResult } from "./git/sync.ts";
+import { CancelledError, type LocalChange, localChanges, type Progress, revert, sync, type SyncOptions, type SyncResult, type Version } from "./git/sync.ts";
 import { ObsidianFs, obsidianHttp } from "./platform/obsidian.ts";
 import { PluginPause } from "./platform/plugins.ts";
 import { AskModal } from "./ui/ask.ts";
 import { ConfirmModal } from "./ui/confirm.ts";
 import { DiffModal } from "./ui/diff.ts";
-import { conflictCopies, isCopy, type Report, ReportModal, SyncView, VIEW_TYPE } from "./ui/report.ts";
+import { conflictCopies, isCopy, type Report, SyncView, VIEW_TYPE } from "./ui/report.ts";
 import { SettingsTab } from "./ui/settings.ts";
 import { DEFAULTS, type DeviceState, type Last, readStored, type Settings, SETTINGS_KEY, STATE_KEY } from "./ui/stored.ts";
 import { ago, concerns, explain, headline, list, notes, progressText, restart, worthAsking } from "./ui/words.ts";
@@ -19,6 +20,8 @@ const MB = 1024 * 1024;
 const STORE_DIR = ".piecemeal";
 /** About how much content one request asks for or sends */
 const BATCH_BYTES = 4 * MB;
+/** How many contents of the repository are kept in mind for comparisons that are opened again */
+const KEPT_CONTENTS = 8;
 
 export default class PiecemealGitPlugin extends Plugin {
   config: Settings = { ...DEFAULTS };
@@ -33,11 +36,16 @@ export default class PiecemealGitPlugin extends Plugin {
   private timer: number | null = null;
   /** True after a sync that nobody asked for failed, so that it is said once and not every few minutes */
   private failedUnasked = false;
-  /** How many files had to be written a second time since the plugin was loaded, because the first write left them cut off */
+  /**
+   * How many files had to be written a second time since the plugin was
+   * loaded, because the first write left them cut off. Shown nowhere: it is
+   * read in the console of a device, to see whether its app loses writes.
+   */
   rewritten = 0;
   private ribbonEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
-  private report: ReportModal | null = null;
+  /** What the icon of the ribbon and the status bar say, so that they are drawn anew only when that changes */
+  private statusShown = "";
   /**
    * The paths of the copies that syncs put beside files that both sides
    * changed. Looked for once among all files of the vault, and kept up from
@@ -51,11 +59,14 @@ export default class PiecemealGitPlugin extends Plugin {
   private looking = false;
   /** The notice that says that files could not be reverted, while it is on the screen */
   private revertFailed: Notice | null = null;
-  /** What files held at the last sync, by the ids of what they held: the last few that were asked for */
-  private readonly befores = new Map<string, Uint8Array>();
+  /** Contents of the repository by their ids: the last few that were asked for */
+  private readonly contents = new Map<string, Uint8Array>();
 
-  override async onload(): Promise<void> {
-    await this.readStored();
+  override onload(): void {
+    const stored = readStored(this.app.loadLocalStorage(SETTINGS_KEY), this.app.loadLocalStorage(STATE_KEY));
+    this.config = stored.config;
+    this.last = stored.state.last;
+    this.panelPlaced = stored.state.panelPlaced;
     this.addSettingTab(new SettingsTab(this.app, this));
     this.schedule();
     this.registerView(VIEW_TYPE, (leaf) => new SyncView(leaf, this));
@@ -116,13 +127,6 @@ export default class PiecemealGitPlugin extends Plugin {
       },
     });
     this.addCommand({
-      id: "report",
-      name: "Show what the last sync did",
-      callback: () => {
-        this.openReport();
-      },
-    });
-    this.addCommand({
       id: "panel",
       name: "Open the panel in the sidebar",
       callback: () => {
@@ -135,58 +139,12 @@ export default class PiecemealGitPlugin extends Plugin {
     // The desktop app has a bar at the bottom. The mobile app shows none.
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("piecemeal-git-status", "mod-clickable");
+    this.statusEl.setAttribute("aria-label", "Open the panel");
     this.statusEl.addEventListener("click", () => {
-      this.openReport();
+      void this.openPanel();
     });
     this.registerInterval(window.setInterval(() => this.refresh(), 30_000));
     this.refresh();
-  }
-
-  override onunload(): void {
-    this.report?.close();
-  }
-
-  /**
-   * Reads the settings, and what else is kept, from the storage that Obsidian
-   * gives the vault on this device. A device that had them in the file
-   * `data.json` of the plugin, as before, takes them from there once, and the
-   * file goes: left there, it would look as if the settings were in it.
-   */
-  private async readStored(): Promise<void> {
-    const settings: unknown = this.app.loadLocalStorage(SETTINGS_KEY);
-    const state: unknown = this.app.loadLocalStorage(STATE_KEY);
-    const path = this.manifest.dir === undefined ? null : `${this.manifest.dir}/data.json`;
-    const { adapter } = this.app.vault;
-    /** True if the settings are in the storage of the app, so that the file of before has nothing to say */
-    const kept = typeof settings === "object" && settings !== null;
-    let file: unknown = null;
-    let fileIsThere = false;
-    try {
-      fileIsThere = path !== null && (await adapter.exists(path));
-      if (fileIsThere && !kept) {
-        // Not what Obsidian reads the file with: that takes a file that is cut off for no file at all
-        file = JSON.parse(await adapter.read(path!));
-      }
-    } catch (error) {
-      // There, and not to be read. The settings start as the plugin comes, and the file stays for a person to look at.
-      console.error("piecemeal-git: the settings of before could not be read", error);
-      fileIsThere = false;
-    }
-    const stored = readStored(settings, state, file);
-    this.config = stored.config;
-    this.last = stored.state.last;
-    this.panelPlaced = stored.state.panelPlaced;
-    if (stored.fromFile) {
-      this.app.saveLocalStorage(SETTINGS_KEY, this.config);
-      this.app.saveLocalStorage(STATE_KEY, { last: this.last, panelPlaced: this.panelPlaced } satisfies DeviceState);
-    }
-    if (fileIsThere && path !== null && (stored.fromFile || kept)) {
-      try {
-        await adapter.remove(path);
-      } catch (error) {
-        console.error("piecemeal-git: the file of the settings of before could not be removed", error);
-      }
-    }
   }
 
   /** Keeps the settings, after one of them changed. */
@@ -261,17 +219,13 @@ export default class PiecemealGitPlugin extends Plugin {
     }
   }
 
-  /** The reports that are on the screen: the panels of the sidebars, and the dialog while it is open. */
+  /** The reports of the panels that are made. A panel that was not looked at yet is not made yet. */
   private reports(): Report[] {
     const shown: Report[] = [];
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
-      // A panel that was not looked at yet is not made yet
       if (leaf.view instanceof SyncView) {
         shown.push(leaf.view.report);
       }
-    }
-    if (this.report !== null) {
-      shown.push(this.report.report);
     }
     return shown;
   }
@@ -297,18 +251,6 @@ export default class PiecemealGitPlugin extends Plugin {
       this.timer = window.setInterval(() => void this.sync(true), minutes * 60_000);
       this.registerInterval(this.timer);
     }
-  }
-
-  openReport(): void {
-    // One at a time: asked for twice, it is the same list, not one on top of the other
-    this.report?.close();
-    const report = new ReportModal(this.app, this, () => {
-      if (this.report === report) {
-        this.report = null;
-      }
-    });
-    this.report = report;
-    report.open();
   }
 
   /** Opens the settings of Obsidian at the tab of this plugin. */
@@ -340,6 +282,24 @@ export default class PiecemealGitPlugin extends Plugin {
         words = `Synced ${ago(last.at)}`;
       }
     }
+    // Asked every half a minute, and a few times a second while a sync runs: mostly it says what it said
+    const shown = `${this.running}\n${icon}\n${words}`;
+    if (shown !== this.statusShown) {
+      this.statusShown = shown;
+      this.drawStatus(icon, words);
+    }
+    for (const report of this.reports()) {
+      if (this.running) {
+        report.progress(words);
+      } else {
+        // How long ago the last sync was changes by itself as time goes by
+        report.tick();
+      }
+    }
+  }
+
+  /** Draws the icon of the ribbon and the status bar. */
+  private drawStatus(icon: string, words: string): void {
     if (this.ribbonEl !== null) {
       this.ribbonEl.toggleClass("piecemeal-git-syncing", this.running);
       this.ribbonEl.toggleClass("piecemeal-git-failed", !this.running && icon === "alert-triangle");
@@ -354,15 +314,6 @@ export default class PiecemealGitPlugin extends Plugin {
       setIcon(this.statusEl.createSpan(), this.running ? "refresh-cw" : icon);
       this.statusEl.toggleClass("piecemeal-git-syncing", this.running);
       this.statusEl.createSpan({ text: words.replace(/^Syncing… /, "") });
-      this.statusEl.setAttribute("aria-label", "Show what the last sync did");
-    }
-    for (const report of this.reports()) {
-      if (this.running) {
-        report.progress(words);
-      } else {
-        // How long ago the last sync was changes by itself as time goes by
-        report.tick();
-      }
     }
   }
 
@@ -391,7 +342,7 @@ export default class PiecemealGitPlugin extends Plugin {
         button.addEventListener("click", (event) => {
           event.stopPropagation();
           notice.hide();
-          this.openReport();
+          void this.openPanel();
         });
       }),
     );
@@ -520,30 +471,45 @@ export default class PiecemealGitPlugin extends Plugin {
   looked = false;
 
   /**
-   * What a file held when the vault was last synced. The device does not
-   * keep it, so the repository is asked. The last few are kept in mind, for a
-   * comparison that is opened a second time.
+   * Contents of the repository by their ids. The device keeps no contents of
+   * its own, so the repository is asked, for all that are not kept in mind
+   * in one request. The last few are kept, for a comparison that is opened again.
    */
-  async contentBefore(entry: Entry): Promise<Uint8Array> {
-    const kept = this.befores.get(entry.oid);
-    if (kept !== undefined) {
-      return kept;
+  private async fromRepository(oids: string[]): Promise<Map<string, Uint8Array>> {
+    const found = new Map<string, Uint8Array>();
+    const missing = new Set<string>();
+    for (const oid of oids) {
+      const kept = this.contents.get(oid);
+      if (kept === undefined) {
+        missing.add(oid);
+      } else {
+        found.set(oid, kept);
+      }
     }
-    const { options } = this.common();
-    const fetched = await fetchPack(options.http, options.remote, { wants: [entry.oid] });
-    const object = (await parsePack(fetched.pack)).find((candidate) => candidate.oid === entry.oid);
-    if (object === undefined || object.type !== "blob") {
-      throw new Error("The server did not send the file as it was.");
+    if (missing.size > 0) {
+      const { options } = this.common();
+      const fetched = await fetchPack(options.http, options.remote, { wants: [...missing] });
+      for (const object of await parsePack(fetched.pack)) {
+        if (object.type === "blob" && missing.delete(object.oid)) {
+          found.set(object.oid, object.data);
+          this.contents.set(object.oid, object.data);
+        }
+      }
+      if (missing.size > 0) {
+        throw new Error("The server did not send the file as it was.");
+      }
+      for (const oid of this.contents.keys()) {
+        if (this.contents.size <= KEPT_CONTENTS) {
+          break;
+        }
+        this.contents.delete(oid);
+      }
     }
-    this.befores.set(entry.oid, object.data);
-    if (this.befores.size > 4) {
-      this.befores.delete(this.befores.keys().next().value!);
-    }
-    return object.data;
+    return found;
   }
 
   /** What a file of the vault holds now, or null if it is not there. */
-  async contentNow(path: string): Promise<Uint8Array | null> {
+  private async contentNow(path: string): Promise<Uint8Array | null> {
     return this.common().fs.read(path);
   }
 
@@ -560,7 +526,7 @@ export default class PiecemealGitPlugin extends Plugin {
       waiting: change.kind === "new" ? "Reading the file…" : "Asking the repository for the file as it was…",
       beforeSize: change.beforeSize,
       afterSize: change.size,
-      before: async () => (change.before === null ? nothing : await this.contentBefore(change.before)),
+      before: async () => (change.before === null ? nothing : (await this.fromRepository([change.before.oid])).get(change.before.oid)!),
       after: async () => (change.kind === "removed" ? nothing : ((await this.contentNow(change.path)) ?? nothing)),
       actions: [
         {
@@ -582,6 +548,66 @@ export default class PiecemealGitPlugin extends Plugin {
               },
             }
           : undefined,
+    }).open();
+  }
+
+  /**
+   * Shows what a sync changed in a file: what the two sides had agreed on
+   * for it before the sync, and after it, as `git diff` shows it for two
+   * commits. The two are asked of the repository in one request, unless
+   * the vault still holds the file as the sync left it.
+   *
+   * @param what what the sync did with the file, in a sentence
+   * @param leave called before the file is opened, so that what covers it can make way
+   */
+  openSyncDiff(path: string, version: Version, what: string, leave: () => void): void {
+    const nothing = new Uint8Array(0);
+    const { before, after } = version;
+    const read = async (): Promise<{ before: Uint8Array; after: Uint8Array }> => {
+      let now: Uint8Array | null = null;
+      if (after !== null) {
+        const data = await this.contentNow(path);
+        if (data !== null && (await objectId({ type: "blob", data })) === after.oid) {
+          now = data;
+        }
+      }
+      const wanted: string[] = [];
+      if (before !== null) {
+        wanted.push(before.oid);
+      }
+      if (after !== null && now === null) {
+        wanted.push(after.oid);
+      }
+      const got = wanted.length === 0 ? new Map<string, Uint8Array>() : await this.fromRepository(wanted);
+      return {
+        before: before === null ? nothing : got.get(before.oid)!,
+        after: after === null ? nothing : (now ?? got.get(after.oid)!),
+      };
+    };
+    /** The two, read once for both of the questions of the dialog */
+    let both: Promise<{ before: Uint8Array; after: Uint8Array }> | null = null;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    new DiffModal(this.app, {
+      title: path,
+      what: before === null ? `${what} A new file.` : after === null ? `${what} Removed.` : what,
+      legend: before !== null && after !== null ? "− is a line as it was before this sync, + one as the sync left it." : undefined,
+      waiting: "Asking the repository for the file as it was…",
+      beforeSize: version.beforeSize,
+      afterSize: version.afterSize,
+      before: async () => (await (both ??= read())).before,
+      after: async () => (await (both ??= read())).after,
+      actions:
+        file instanceof TFile
+          ? [
+              {
+                text: "Open the file",
+                run: async () => {
+                  leave();
+                  await this.app.workspace.getLeaf(false).openFile(file);
+                },
+              },
+            ]
+          : [],
     }).open();
   }
 

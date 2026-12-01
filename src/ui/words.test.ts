@@ -70,6 +70,7 @@ describe("the words of the plugin", () => {
       tooLargeThere: [],
       sameName: [],
       busy: [],
+      versions: new Map(),
       ...over,
     });
     const copy = (name: string): string => `${name} (conflict 2026-11-22 0915).md`;

@@ -236,6 +236,23 @@ export interface SyncResult {
   sameName: string[];
   /** Files that changed while the sync ran. The next sync takes care of them. */
   busy: string[];
+  /**
+   * What the sync changed in each file that it took, sent, put together or
+   * removed, by its path: what the two sides had agreed on for it before the
+   * sync, and what they agree on after it. Both are in the repository, so the
+   * two can be had from there and compared, as `git diff` compares two commits.
+   */
+  versions: Map<string, Version>;
+}
+
+/** A file as the two sides had agreed on it before a sync, and as they agree on it after it. Null where there was no such file. */
+export interface Version {
+  before: Entry | null;
+  /** How large the file was before the sync, where that was noted */
+  beforeSize: number | null;
+  after: Entry | null;
+  /** How large the file is after the sync, where that is known */
+  afterSize: number | null;
 }
 
 interface State {
@@ -552,6 +569,11 @@ function carry(done: SyncResult, result: SyncResult): void {
   done.conflicts = byPath(done.conflicts, result.conflicts);
   done.later = byPath(done.later, result.later);
   done.clashes = byPath(done.clashes, result.clashes);
+  // Before the first attempt that changed a file, and after the last one
+  for (const [path, version] of result.versions) {
+    const was = done.versions.get(path);
+    done.versions.set(path, was === undefined ? version : { ...version, before: was.before, beforeSize: was.beforeSize });
+  }
 }
 
 /** A file of the vault that is not as it was when the vault was last synced. */
@@ -606,43 +628,49 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     }
   };
   // What the files held is asked for first, a few megabytes at a time, and nothing is touched before it is there
-  const wanted = changes.filter((change) => change.before !== null && (change.beforeSize ?? 0) <= options.maxFileBytes);
+  const wanted: LocalChange[] = [];
   for (const change of changes) {
-    if (change.before !== null && !wanted.includes(change)) {
+    if (change.before === null) {
+      continue;
+    }
+    if ((change.beforeSize ?? 0) <= options.maxFileBytes) {
+      wanted.push(change);
+    } else {
       left.push(change.path);
     }
   }
+  const leftAlone = new Set(left);
   const held = new Map<string, Uint8Array>();
-  let batch: string[] = [];
+  let batch = new Set<string>();
   let bytes = 0;
   const flush = async (): Promise<void> => {
-    if (batch.length === 0) {
+    if (batch.size === 0) {
       return;
     }
-    const fetched = await fetchPack(http, remote, { wants: batch });
+    const fetched = await fetchPack(http, remote, { wants: [...batch] });
     for (const object of await parsePack(fetched.pack)) {
       if (object.type === "blob") {
         held.set(object.oid, object.data);
       }
     }
-    batch = [];
+    batch = new Set();
     bytes = 0;
   };
   for (const change of wanted) {
     const { oid } = change.before!;
-    if (held.has(oid) || batch.includes(oid)) {
+    if (held.has(oid) || batch.has(oid)) {
       continue;
     }
     const size = change.beforeSize ?? 0;
-    if (batch.length > 0 && bytes + size > options.batchBytes) {
+    if (batch.size > 0 && bytes + size > options.batchBytes) {
       await flush();
     }
-    batch.push(oid);
+    batch.add(oid);
     bytes += size;
   }
   await flush();
 
-  const touching = changes.filter((change) => !left.includes(change.path)).map((change) => change.path);
+  const touching = changes.filter((change) => !leftAlone.has(change.path)).map((change) => change.path);
   if (touching.length > 0) {
     await options.beforeWrite?.(touching);
   }
@@ -658,7 +686,7 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     }
     const data = held.get(change.before.oid);
     if (data === undefined) {
-      if (!left.includes(change.path)) {
+      if (!leftAlone.has(change.path)) {
         throw new Error(`The server did not send ${change.path} as it was.`);
       }
       continue;
@@ -697,6 +725,7 @@ function emptyResult(): SyncResult {
     tooLargeThere: [],
     sameName: [],
     busy: [],
+    versions: new Map(),
   };
 }
 
@@ -1440,12 +1469,19 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const aside: { path: string; copy: string; h: Entry }[] = [];
   const copyNames = new Set<string>();
   /**
+   * The files of the vault that may be copies, looked for when the first file
+   * gives way. Every file was looked through for each before, which costs
+   * much where all files give way, as after what was agreed on was lost.
+   */
+  let copiesHere: string[] | null = null;
+  /**
    * Gives the name to the version of the remote, and keeps the one of the vault beside it.
    * @returns the name of the copy
    */
   const takeTheirs = (path: string, h: Entry, t: Entry): string => {
     // A sync that was cut off may have made the copy of this very version already
-    let copy = [...here.keys()].find((other) => isCopyOf(other, path) && here.get(other)!.oid === h.oid);
+    copiesHere ??= [...here.keys()].filter((other) => other.includes(" (conflict "));
+    let copy = copiesHere.find((other) => isCopyOf(other, path) && here.get(other)!.oid === h.oid);
     if (copy === undefined) {
       copy = conflictPath(path, now, (p) => paths.has(p) || target.has(p) || copyNames.has(p));
       copyNames.add(copy);
@@ -2052,7 +2088,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     if (downloads.length > 0) {
       // Asked for when the first file needs it. A sync that only looks again at files that stay out asks nothing.
       const toTake = [...new Set(downloads.filter(({ entry }) => isFile(entry)).map(({ entry }) => entry.oid))];
-      const sizeOf = async (oid: string): Promise<number | undefined> => (await sizesFor(toTake)).get(oid);
+      // Asked once for all of them: asked for each file, it would go through all of them for each file
+      let sizes: Promise<Map<string, number>> | null = null;
+      const sizeOf = async (oid: string): Promise<number | undefined> => (await (sizes ??= sizesFor(toTake))).get(oid);
       /** The paths that wait for the content with an id */
       const wanted = new Map<string, { path: string; entry: Entry }[]>();
       /** `tooLarge` is the size of a file that stays out of the vault because of it */
@@ -2280,6 +2318,21 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     ended = true;
   } finally {
     await saveState();
+    // What the files that this attempt changed held before it and hold now, also where the remote turned
+    // away the rest of what it sent: an attempt after it does not tell of what this one did
+    const before = (path: string): Entry | null => (Object.hasOwn(state.tree, path) ? state.tree[path] : null);
+    for (const path of [...result.downloaded, ...result.uploaded, ...result.merged, ...result.deletedHere, ...result.deletedThere]) {
+      const was = before(path);
+      const now = agreed.get(path) ?? null;
+      if (!same(was ?? undefined, now ?? undefined)) {
+        result.versions.set(path, {
+          before: was,
+          beforeSize: was !== null && Object.hasOwn(state.stat, path) ? state.stat[path].size : null,
+          after: now,
+          afterSize: now === null ? null : (stats.get(path)?.size ?? large.get(path) ?? null),
+        });
+      }
+    }
   }
   result.commit = tip;
 }

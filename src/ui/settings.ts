@@ -3,7 +3,7 @@ import { lsRefs, remoteOf } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
 import { obsidianHttp } from "../platform/obsidian.ts";
 import { type Settings } from "./stored.ts";
-import { ago, explain, httpsAddress } from "./words.ts";
+import { explain, httpsAddress } from "./words.ts";
 
 /** A row of the settings: what it is called, and which of the settings it holds. */
 type Row = { name: string; desc?: string } & (
@@ -14,12 +14,11 @@ type Row = { name: string; desc?: string } & (
   /** One of a few: `choices` has what each of them is called, by the word that is kept for it */
   | { type: "choice"; key: "onConflict"; choices: Record<Settings["onConflict"], string> }
   /** A row that holds none of the settings, and is drawn by the tab */
-  | { type: "drawn"; key: "state" | "check" }
+  | { type: "drawn"; key: "check" }
 );
 
 /** The rows in the order and under the headings in which they are shown. */
 const GROUPS: { heading?: string; rows: Row[] }[] = [
-  { rows: [{ type: "drawn", key: "state", name: "Sync" }] },
   {
     heading: "Repository",
     rows: [
@@ -98,43 +97,10 @@ export class SettingsTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  /** Draws a row that holds none of the settings. */
+  /** Draws the row that holds none of the settings: the one that checks the address and the token. */
   private draw(row: Row & { type: "drawn" }, setting: Setting): void {
     const { plugin } = this;
     setting.setName(row.name);
-    if (row.key === "state") {
-      const { last } = plugin;
-      const said = (): string => {
-        if (plugin.config.url === "") {
-          return "Give the address of a repository below, and a token if it is not open to everyone. Try it on a copy of a vault first.";
-        }
-        if (plugin.last === null) {
-          return "Not synced yet.";
-        }
-        return plugin.last.ok ? `Synced ${ago(plugin.last.at)}. ${plugin.last.text}` : `The last sync failed, ${ago(plugin.last.at)}. ${plugin.last.text}`;
-      };
-      setting.setDesc(said());
-      setting.addButton((button) =>
-        button
-          .setButtonText("What it did")
-          .setDisabled(last === null)
-          .onClick(() => {
-            plugin.openReport();
-          }),
-      );
-      setting.addButton((button) =>
-        button
-          .setButtonText("Sync now")
-          .setCta()
-          .onClick(async () => {
-            button.setDisabled(true).setButtonText("Syncing…");
-            await plugin.sync();
-            button.setDisabled(false).setButtonText("Sync now");
-            setting.setDesc(said());
-          }),
-      );
-      return;
-    }
     setting.setDesc(row.desc ?? "");
     setting.addButton((button) =>
       button.setButtonText("Check").onClick(async () => {

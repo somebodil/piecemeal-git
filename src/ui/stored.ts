@@ -72,7 +72,7 @@ export const SETTINGS_KEY = "piecemeal-git-settings";
 export const STATE_KEY = "piecemeal-git-state";
 
 /** The settings that are one of a few words, with the words that each of them can be */
-export const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = { onConflict: ["later", "both"] };
+const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = { onConflict: ["later", "both"] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -101,24 +101,13 @@ function readLast(kept: unknown): Last | null {
 /**
  * Works out what the plugin starts with.
  *
- * Before, all of it was in the file `data.json` of the plugin. A device that
- * still has that file and nothing kept in the storage of the app takes it
- * from the file, once.
- *
  * @param settings what the storage of the app has under `SETTINGS_KEY`
  * @param state what it has under `STATE_KEY`
- * @param file what the file of before holds, read only if `settings` is not there.
- *   Null if there is none, and not an object if it cannot be read.
- * @returns `fromFile` is true if the settings are those of the file, and have to be kept in the storage of the app now
  */
-export function readStored(settings: unknown, state: unknown, file?: unknown): { config: Settings; state: DeviceState; fromFile: boolean } {
-  const fromFile = !isRecord(settings) && isRecord(file);
-  const source = isRecord(settings) ? settings : isRecord(file) ? file : {};
-  // The file of before held how the last sync went too
-  const rest = isRecord(state) ? state : fromFile ? source : {};
+export function readStored(settings: unknown, state: unknown): { config: Settings; state: DeviceState } {
+  const rest = isRecord(state) ? state : {};
   return {
-    config: readSettings(source),
+    config: readSettings(isRecord(settings) ? settings : {}),
     state: { last: readLast(rest["last"]), panelPlaced: rest["panelPlaced"] === true },
-    fromFile,
   };
 }

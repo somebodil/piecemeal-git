@@ -6,34 +6,17 @@ describe("what the plugin keeps on the device", () => {
   const last = { at: 1_795_000_000_000, ok: true, text: "Synced: 2 taken, 0 sent.", attention: false };
 
   it("starts as the plugin comes where nothing is kept", () => {
-    assert.deepEqual(readStored(null, null, null), { config: DEFAULTS, state: { last: null, panelPlaced: false }, fromFile: false });
-    assert.deepEqual(readStored(undefined, undefined), { config: DEFAULTS, state: { last: null, panelPlaced: false }, fromFile: false });
+    assert.deepEqual(readStored(null, null), { config: DEFAULTS, state: { last: null, panelPlaced: false } });
+    assert.deepEqual(readStored(undefined, undefined), { config: DEFAULTS, state: { last: null, panelPlaced: false } });
+    for (const kept of ["", "{", 3, [], true]) {
+      assert.deepEqual(readStored(kept, kept), { config: DEFAULTS, state: { last: null, panelPlaced: false } });
+    }
   });
 
   it("reads the settings and how the last sync went, each from its place", () => {
-    const stored = readStored({ url: "https://host.example/vault.git", everyMinutes: 10, onStart: true }, { last, panelPlaced: true }, null);
+    const stored = readStored({ url: "https://host.example/vault.git", everyMinutes: 10, onStart: true }, { last, panelPlaced: true });
     assert.deepEqual(stored.config, { ...DEFAULTS, url: "https://host.example/vault.git", everyMinutes: 10, onStart: true });
-    assert.deepEqual([stored.state, stored.fromFile], [{ last, panelPlaced: true }, false]);
-  });
-
-  it("takes all of it from the file of before, once, where the storage of the app has no settings", () => {
-    const file = { ...DEFAULTS, url: "https://host.example/vault.git", tokenSecret: "my-token", authorName: "Me", last, panelPlaced: true };
-    const stored = readStored(null, null, file);
-    assert.deepEqual(stored.config, { ...DEFAULTS, url: "https://host.example/vault.git", tokenSecret: "my-token", authorName: "Me" });
-    assert.deepEqual([stored.state, stored.fromFile], [{ last, panelPlaced: true }, true]);
-    // A file of the version that did not know the panel yet
-    assert.deepEqual(readStored(null, null, { url: "https://host.example/vault.git", last }).state, { last, panelPlaced: false });
-  });
-
-  it("leaves the file of before alone once the settings are kept in the storage of the app", () => {
-    const stored = readStored({ url: "https://new.example/vault.git" }, null, { url: "https://old.example/vault.git", last, panelPlaced: true });
-    assert.deepEqual([stored.config.url, stored.state, stored.fromFile], ["https://new.example/vault.git", { last: null, panelPlaced: false }, false]);
-  });
-
-  it("starts as the plugin comes where the file of before cannot be read, and does not take it for settings", () => {
-    for (const file of [undefined, "", "{", 3, [], true]) {
-      assert.deepEqual(readStored(null, null, file), { config: DEFAULTS, state: { last: null, panelPlaced: false }, fromFile: false });
-    }
+    assert.deepEqual(stored.state, { last, panelPlaced: true });
   });
 
   it("lets the version of this device keep the name where it is the later one, unless it is told to always keep both", () => {

@@ -1,4 +1,4 @@
-import { type App, ButtonComponent, ExtraButtonComponent, ItemView, Modal, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
+import { type App, ButtonComponent, ExtraButtonComponent, ItemView, Platform, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
 import type PiecemealGitPlugin from "../main.ts";
 import { ago, headline } from "./words.ts";
 
@@ -23,10 +23,10 @@ export function conflictCopies(app: App): string[] {
 }
 
 /**
- * The state of the sync, drawn into an element: how the last sync went, a
- * button that starts one, the copies that wait to be looked at, each with the
- * two ways to be done with it, and what the last sync did, file by file.
- * The dialog and the panel of the sidebar show the same.
+ * The state of the sync, drawn into the panel of the sidebar: how the last
+ * sync went, a button that starts one, what changed in the vault since, the
+ * copies that wait to be looked at, each with the two ways to be done with
+ * it, and what the last sync did, file by file.
  */
 export class Report {
   private readonly app: App;
@@ -62,6 +62,34 @@ export class Report {
     }
   }
 
+  /**
+   * A path of what the last sync did. Pressed, it shows what the sync changed
+   * in the file. A copy that is still there shows how it differs from the
+   * file that it is beside, as "Compare" does. A file that the sync left as
+   * it was, as one that was too large, opens.
+   */
+  private done(parent: HTMLElement, path: string, what: string): void {
+    const { app, plugin } = this;
+    if (isCopy(path)) {
+      const copy = app.vault.getAbstractFileByPath(path);
+      const original = path.replace(COPY, "");
+      if (copy instanceof TFile && app.vault.getAbstractFileByPath(original) instanceof TFile) {
+        parent.createEl("a", { text: path, cls: "piecemeal-git-path" }).addEventListener("click", () => {
+          plugin.openCopyDiff(copy, original);
+        });
+        return;
+      }
+    }
+    const version = plugin.lastResult?.versions.get(path);
+    if (version === undefined) {
+      this.path(parent, path);
+      return;
+    }
+    parent.createEl("a", { text: path, cls: "piecemeal-git-path" }).addEventListener("click", () => {
+      plugin.openSyncDiff(path, version, what, this.leave);
+    });
+  }
+
   private section(title: string, paths: string[], note?: string): void {
     if (paths.length === 0) {
       return;
@@ -80,7 +108,7 @@ export class Report {
       filled = true;
       const rows = details.createEl("ul");
       for (const path of paths.slice(0, 500)) {
-        this.path(rows.createEl("li"), path);
+        this.done(rows.createEl("li"), path, `${title}.`);
       }
       if (paths.length > 500) {
         rows.createEl("li", { text: `and ${paths.length - 500} more` });
@@ -332,33 +360,6 @@ export class Report {
   }
 }
 
-/** The report as a dialog. */
-export class ReportModal extends Modal {
-  readonly report: Report;
-  private readonly plugin: PiecemealGitPlugin;
-  private readonly closed: () => void;
-
-  /** @param closed called when the dialog is gone from the screen */
-  constructor(app: App, plugin: PiecemealGitPlugin, closed: () => void) {
-    super(app);
-    this.plugin = plugin;
-    this.report = new Report(app, plugin, this.contentEl, () => this.close());
-    this.closed = closed;
-  }
-
-  override onOpen(): void {
-    this.modalEl.addClass("piecemeal-git-modal");
-    this.setTitle("Sync with the repository");
-    this.report.render();
-    this.plugin.shown();
-  }
-
-  override onClose(): void {
-    this.contentEl.empty();
-    this.closed();
-  }
-}
-
 /** What Obsidian knows the panel by */
 export const VIEW_TYPE = "piecemeal-git";
 
@@ -376,7 +377,26 @@ export class SyncView extends ItemView {
   constructor(leaf: WorkspaceLeaf, plugin: PiecemealGitPlugin) {
     super(leaf);
     this.plugin = plugin;
-    this.report = new Report(this.app, plugin, this.contentEl, () => undefined);
+    this.report = new Report(this.app, plugin, this.contentEl, () => {
+      this.leave();
+    });
+  }
+
+  /**
+   * Makes way for a file that is opened from the panel. On a phone a sidebar
+   * covers the notes while it is open, so it closes.
+   */
+  private leave(): void {
+    if (!Platform.isPhone) {
+      return;
+    }
+    const { workspace } = this.app;
+    const root = this.leaf.getRoot();
+    for (const side of [workspace.leftSplit, workspace.rightSplit]) {
+      if (root === side) {
+        side.collapse();
+      }
+    }
   }
 
   override getViewType(): string {

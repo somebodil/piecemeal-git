@@ -260,6 +260,36 @@ describe("sync", () => {
     assert.deepEqual([again.merged, again.downloaded, again.uploaded], [[], [], []]);
   });
 
+  it("tells what each file that it changed held before it and holds after it, as the repository has the two", async () => {
+    const w = setup({ "sent.md": "one\n", "taken.md": "two\n", "gone here.md": "three\n", "gone there.md": "four\n", "note.md": "a\nb\nc\nd\ne\n" });
+    await w.syncPhone();
+    const at = (rev: string): { oid: string; mode: string } => ({ oid: server.git(path.basename(w.url), "rev-parse", rev), mode: "100644" });
+    const first = server.git(path.basename(w.url), "rev-parse", "main");
+    w.writePc("taken.md", "two, from the computer\n");
+    unlinkSync(path.join(w.pcDir, "gone here.md"));
+    w.writePc("note.md", "A\nb\nc\nd\ne\n");
+    w.pushPc();
+    w.writePhone("sent.md", "one, from the phone\n");
+    w.writePhone("new.md", "new\n");
+    w.removePhone("gone there.md");
+    w.writePhone("note.md", "a\nb\nc\nd\nE\n");
+    const result = await w.syncPhone();
+    assert.deepEqual(result.merged, ["note.md"]);
+    assert.deepEqual(Object.fromEntries(result.versions), {
+      "sent.md": { before: at(`${first}:sent.md`), beforeSize: 4, after: at("main:sent.md"), afterSize: 20 },
+      "new.md": { before: null, beforeSize: null, after: at("main:new.md"), afterSize: 4 },
+      "taken.md": { before: at(`${first}:taken.md`), beforeSize: 4, after: at("main:taken.md"), afterSize: 23 },
+      "gone here.md": { before: at(`${first}:gone here.md`), beforeSize: 6, after: null, afterSize: null },
+      "gone there.md": { before: at(`${first}:gone there.md`), beforeSize: 5, after: null, afterSize: null },
+      // Both changes, as both sides hold the text now
+      "note.md": { before: at(`${first}:note.md`), beforeSize: 10, after: at("main:note.md"), afterSize: 10 },
+    });
+    assert.equal(w.readPhone("note.md"), "A\nb\nc\nd\nE\n");
+
+    const again = await w.syncPhone();
+    assert.equal(again.versions.size, 0);
+  });
+
   it("takes the text of the remote when it holds the change of the vault too", async () => {
     const w = setup({ "note.md": "one\ntwo\nthree\nfour\nfive\n" });
     await w.syncPhone();
@@ -2014,6 +2044,13 @@ describe("sync", () => {
       assert.deepEqual(result.deletedThere, ["gone.md"]);
       assert.deepEqual(result.uploaded.sort(), ["mine.png", copy]);
       assert.deepEqual([result.conflicts, result.downloaded.sort(), trashed], [[{ path: "same.png", copy }], ["same.png", "unrelated.md"], {}]);
+      // And what each file held before the sync and holds now, the files of the first attempt with them
+      assert.deepEqual([...result.versions.keys()].sort(), [copy, "gone.md", "mine.png", "same.png", "unrelated.md"].sort());
+      const first = server.git(path.basename(w.url), "rev-parse", "main~4");
+      assert.deepEqual(
+        [result.versions.get("gone.md")?.after, result.versions.get("mine.png")?.before?.oid, result.versions.get(copy)?.before],
+        [null, server.git(path.basename(w.url), "rev-parse", `${first}:mine.png`), null],
+      );
       assert.deepEqual(w.log(), ["from the phone", "meanwhile", "from the phone", "from the computer", "first"]);
       w.pullPc();
       assert.deepEqual([bytes(w.pcDir, "mine.png"), bytes(w.pcDir, "same.png"), bytes(w.pcDir, copy), w.readPc("gone.md")], [bin(3, 3000), bin(2), bin(4, 3000), null]);
