@@ -754,20 +754,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     // it tracks, and no server takes a commit with such a name in it
     DOT_GIT.test(path) ||
     (options.exclude?.(path, isDir) ?? false);
-  /**
-   * What a file of the vault holds as the sync takes it, from what was read
-   * of it: a note that holds none of the versions in `known` is a change of
-   * this device, and is taken as it is sent, trimmed (`trimNotes`). Not for a
-   * link: what is read of it is where it points.
-   */
-  const asSent = async (path: string, data: Uint8Array, known: (string | undefined)[]): Promise<{ data: Uint8Array; oid: string }> => {
-    const oid = await objectId({ type: "blob", data });
-    if (options.trimNotes !== true || !isNote(path) || known.includes(oid)) {
-      return { data, oid };
-    }
-    const trimmed = trimNote(data);
-    return trimmed === null ? { data, oid } : { data: trimmed, oid: await objectId({ type: "blob", data: trimmed }) };
-  };
 
   // --- How the vault spells its names ----------------------------------------
   // Most phones and computers take "a.md" and "A.md" for the same file, and git
@@ -853,6 +839,38 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const linkAt = async (path: string): Promise<Uint8Array | null> => {
     const target = (await fs.readLink?.(path)) ?? null;
     return target === null ? null : encode(target);
+  };
+
+  /**
+   * What a file of the vault holds as the sync takes it, from what was read
+   * of it: a note that holds none of the versions in `known` is a change of
+   * this device, and is taken as it is sent, trimmed (`trimNotes`). Not for a
+   * link: what is read of it is where it points.
+   */
+  const asSent = async (path: string, data: Uint8Array, known: (string | undefined)[]): Promise<{ data: Uint8Array; oid: string }> => {
+    const oid = await objectId({ type: "blob", data });
+    if (options.trimNotes !== true || !isNote(path) || known.includes(oid)) {
+      return { data, oid };
+    }
+    const trimmed = trimNote(data);
+    return trimmed === null ? { data, oid } : { data: trimmed, oid: await objectId({ type: "blob", data: trimmed }) };
+  };
+
+  /**
+   * Reads a file of the vault as the sync takes it: a link as where it
+   * points, anything else as `asSent` takes it. `raw` is what was read, and
+   * `data` with `oid` is what is sent. Null for a file that is gone.
+   */
+  const readHere = async (
+    path: string,
+    known: (string | undefined)[],
+  ): Promise<{ raw: Uint8Array; data: Uint8Array; oid: string; link: boolean } | null> => {
+    const link = await linkAt(path);
+    if (link !== null) {
+      return { raw: link, data: link, oid: await objectId({ type: "blob", data: link }), link: true };
+    }
+    const raw = await fs.read(path);
+    return raw === null ? null : { raw, link: false, ...(await asSent(path, raw, known)) };
   };
 
   /** The `.gitignore` files that have a say in a folder, the one of the vault first */
@@ -1008,17 +1026,11 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     }
     const read = async (path: string): Promise<void> => {
       const before = agreed.get(path)!;
-      const link = await linkAt(path);
-      const data = link ?? (await fs.read(path));
-      const oid =
-        data === null
-          ? null
-          : link !== null
-            ? await objectId({ type: "blob", data })
-            : (await asSent(path, data, [before.oid, state.taking?.[path]?.oid])).oid;
+      const cutOff = state.taking?.[path]?.oid;
+      const now = await readHere(path, [before.oid, cutOff]);
       // What a sync that was cut off put there is how the remote has the file, and no change of this device
-      if (data !== null && oid !== before.oid && oid !== state.taking?.[path]?.oid) {
-        changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: data.length });
+      if (now !== null && now.oid !== before.oid && now.oid !== cutOff) {
+        changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: now.raw.length });
       }
     };
     await Promise.all(unread.filter((path) => scanned.get(path)!.size <= SMALL_BYTES).map((path) => gate.run(() => read(path))));
@@ -1342,22 +1354,20 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const held = new Map<string, Entry | null>();
     const read = async (path: string): Promise<void> => {
       const agreed = base.get(path);
-      const target = await linkAt(path);
-      const data = target ?? (await fs.read(path));
-      if (data === null) {
+      const now = await readHere(path, knownOf(path));
+      if (now === null) {
         held.set(path, null);
         return;
       }
-      const oid = target !== null ? await objectId({ type: "blob", data }) : (await asSent(path, data, knownOf(path))).oid;
       let mode = MODE_FILE;
-      if (target !== null) {
+      if (now.link) {
         mode = MODE_LINK;
       } else if (agreed !== undefined && (isFile(agreed) || (agreed.mode === MODE_LINK && fs.readLink === undefined))) {
         // Whether a file may be run is not known here, so it stays as the repository has it.
         // So does a link where links cannot be made: it is a file there that holds where it points.
         mode = agreed.mode;
       }
-      held.set(path, { oid, mode });
+      held.set(path, { oid: now.oid, mode });
     };
     {
       const small: string[] = [];
@@ -1817,19 +1827,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // name, and goes to the remote as a new file. Only then does the version of
   // the remote take the name, so that what this device made is never lost.
   for (const { path, copy, h } of aside) {
-    const link = await linkAt(path);
-    const raw = link ?? (await fs.read(path));
     // A note goes beside it as it is sent
-    let seen: { data: Uint8Array; oid: string } | null = null;
-    if (raw !== null) {
-      seen = link !== null ? { data: raw, oid: await objectId({ type: "blob", data: raw }) } : await asSent(path, raw, knownOf(path));
-    }
+    const now = await readHere(path, knownOf(path));
     let stat: FileStat | null = null;
-    if (seen !== null && seen.oid === h.oid) {
-      if (link !== null && fs.writeLink !== undefined) {
-        await fs.writeLink(copy, decode(link));
+    if (now !== null && now.oid === h.oid) {
+      if (now.link && fs.writeLink !== undefined) {
+        await fs.writeLink(copy, decode(now.raw));
       } else {
-        await fs.write(copy, seen.data);
+        await fs.write(copy, now.data);
       }
       stat = await fs.stat(copy);
     }
@@ -2004,15 +2009,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           sent.push({ path, entry: known, stat });
           continue;
         }
-        const link = stat === null ? null : await linkAt(path);
-        const raw = stat === null ? null : (link ?? (await fs.read(path)));
-        if (stat === null || raw === null || raw.length > options.maxFileBytes) {
+        const now = stat === null ? null : await readHere(path, knownOf(path));
+        if (stat === null || now === null || now.raw.length > options.maxFileBytes) {
           result.busy.push(path);
           continue;
         }
-        const data = link !== null ? raw : (await asSent(path, raw, knownOf(path))).data;
-        const blob: GitObject = { type: "blob", data };
-        const entry = { oid: await objectId(blob), mode: here.get(path)!.mode };
+        const blob: GitObject = { type: "blob", data: now.data };
+        const entry = { oid: now.oid, mode: here.get(path)!.mode };
         if (!same(entry, target.get(path))) {
           // What the remote has under another name, as after a file was given a new one, is not sent again
           if (!remoteHas.has(entry.oid)) {
