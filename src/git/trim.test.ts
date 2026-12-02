@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { isNote, trimNote } from "./trim.ts";
+
+const trimmed = (text: string): string | null => {
+  const out = trimNote(new TextEncoder().encode(text));
+  return out === null ? null : new TextDecoder("utf-8", { ignoreBOM: true }).decode(out);
+};
+
+describe("trimNote", () => {
+  it("takes spaces and tabs from the ends of the lines, and empty lines from the end", () => {
+    assert.equal(trimmed("one  \ntwo\t\n  three \t \n\n \n\t\n"), "one\ntwo\n  three\n");
+  });
+
+  it("ends a note with one line break", () => {
+    assert.equal(trimmed("no break at the end"), "no break at the end\n");
+    assert.equal(trimmed("ends in spaces   "), "ends in spaces\n");
+  });
+
+  it("keeps the line breaks that the note has", () => {
+    assert.equal(trimmed("one  \r\ntwo\r\n\r\n"), "one\r\ntwo\r\n");
+  });
+
+  it("leaves white space at the starts of lines and inside them", () => {
+    assert.equal(trimmed("  - indented\n\tcode  with   gaps\n"), null);
+  });
+
+  it("says null for a note that is trimmed already, and keeps an empty note empty", () => {
+    assert.equal(trimmed("trimmed\n"), null);
+    assert.equal(trimmed(""), null);
+    assert.equal(trimmed(" \n\n"), "");
+  });
+
+  it("keeps a mark of the byte order at the start", () => {
+    assert.equal(trimmed("\uFEFFnote  \n"), "\uFEFFnote\n");
+  });
+
+  it("leaves what is not a text in UTF-8", () => {
+    assert.equal(trimNote(new Uint8Array([0x61, 0x20, 0xff, 0x20, 0x0a, 0x0a])), null);
+  });
+});
+
+describe("isNote", () => {
+  it("is true for a file that ends in .md, whatever its capital letters", () => {
+    assert.deepEqual(["a.md", "dir/B.MD", "a.mdx", "a.txt", "md"].map(isNote), [true, true, false, false, false]);
+  });
+});

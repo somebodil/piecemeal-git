@@ -353,7 +353,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * the repository are, who the commits are by, and what is left out.
    */
   private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, onConflict } = this.config;
+    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes, onConflict } = this.config;
     const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
     const fs = new VerifiedFs(
       new ObsidianFs(
@@ -398,6 +398,7 @@ export default class PiecemealGitPlugin extends Plugin {
         // An iPhone, an iPad and a Mac keep the letters of a name like "한글.md" in parts
         composeNames: Platform.isIosApp || Platform.isMacOS,
         mergeText,
+        trimNotes,
         onConflict,
         // Obsidian and its plugins write the files of the settings folder, from what they have in mind
         writtenByPrograms: (path) => path.startsWith(`${configDir}/`),

@@ -2633,4 +2633,108 @@ describe("sync", () => {
       assert.deepEqual(w.pathsThere(), [whole, apart(whole)].sort());
     });
   });
+  describe("with notes that are trimmed before they are sent", () => {
+    const at = (time: string): Date => new Date(`2026-03-01T${time}Z`);
+    const trim: Partial<SyncOptions> = { trimNotes: true };
+    const names = (dir: string): string[] => readdirSync(dir).filter((name) => name !== ".piecemeal").sort();
+
+    it("sends a note that the phone changed without the white space at the ends of its lines, and leaves the file of the phone as it is", async () => {
+      const w = setup({ "note.md": "start\n", "data.txt": "start\n" });
+      await w.syncPhone(trim);
+      w.writePhone("note.md", "one  \ntwo\t\n \n\n");
+      w.writePhone("data.txt", "one  \n");
+      const result = await w.syncPhone(trim);
+
+      assert.deepEqual(result.uploaded.sort(), ["data.txt", "note.md"]);
+      w.pullPc();
+      assert.equal(w.readPc("note.md"), "one\ntwo\n");
+      // What is not a note is sent as it is
+      assert.equal(w.readPc("data.txt"), "one  \n");
+      assert.equal(w.readPhone("note.md"), "one  \ntwo\t\n \n\n");
+      assert.equal(server.git(path.basename(w.url), "fsck", "--strict"), "");
+
+      // Nothing more to send, also where the file is read again: it has a new time, and the same bytes
+      w.writePhone("note.md", "one  \ntwo\t\n \n\n");
+      assert.deepEqual((await w.changesPhone(trim)).changes, []);
+      const again = await w.syncPhone(trim);
+      assert.deepEqual([again.uploaded, again.downloaded, again.conflicts], [[], [], []]);
+      assert.deepEqual(w.log(), ["from the phone", "first"]);
+    });
+
+    it("takes a note that differs from what was agreed on only by such white space for no change, so the version of the remote takes its place without a copy", async () => {
+      /** A program on the phone took the line break at the end of the note away, after the computer changed it */
+      const run = async (extra: Partial<SyncOptions>) => {
+        const w = setup({ "note.md": "start\n" });
+        await w.syncPhone();
+        w.commitThere({ "note.md": "the computer's\n" }, "from the computer", at("10:00:00"));
+        w.writePhone("note.md", "start", at("10:05:00"));
+        const result = await w.syncPhone({ onConflict: "later", ...extra });
+        return { w, result };
+      };
+      const { w, result } = await run(trim);
+      assert.deepEqual([result.conflicts, result.later, result.uploaded, result.downloaded], [[], [], [], ["note.md"]]);
+      assert.equal(w.readPhone("note.md"), "the computer's\n");
+      assert.deepEqual(names(w.phoneDir), ["note.md"]);
+      w.pullPc();
+      assert.equal(w.readPc("note.md"), "the computer's\n");
+
+      // Untrimmed, the note of the phone is the later change, and is sent over what the computer made
+      const untrimmed = await run({});
+      assert.deepEqual(untrimmed.result.later, [{ path: "note.md", kept: "here" }]);
+      untrimmed.w.pullPc();
+      assert.equal(untrimmed.w.readPc("note.md"), "start");
+    });
+
+    it("leaves a note of the remote as it is, white space and all, where the phone did not change it", async () => {
+      const w = setup({ "note.md": "start  \n\n", "same.md": "same  \n" });
+      // The phone has one of them already, to the byte: a first sync takes it as it is, and does not replace it
+      w.writePhone("same.md", "same  \n");
+      const first = await w.syncPhone(trim);
+      assert.deepEqual([first.downloaded, first.replaced, first.uploaded], [["note.md"], [], []]);
+      assert.equal(w.readPhone("note.md"), "start  \n\n");
+
+      w.writePhone("note.md", "start  \n\n");
+      const again = await w.syncPhone(trim);
+      assert.deepEqual([again.uploaded, again.downloaded], [[], []]);
+      assert.deepEqual(w.log(), ["first"]);
+    });
+
+    it("puts a text together from the note as it is sent", async () => {
+      const w = setup({ "note.md": "a\nb\nc\n" });
+      await w.syncPhone(trim);
+      w.commitThere({ "note.md": "a\nb\nC\n" }, "from the computer");
+      w.writePhone("note.md", "A  \nb\nc\n");
+      const result = await w.syncPhone(trim);
+
+      assert.deepEqual([result.merged, result.conflicts], [["note.md"], []]);
+      assert.equal(w.readPhone("note.md"), "A\nb\nC\n");
+      w.pullPc();
+      assert.equal(w.readPc("note.md"), "A\nb\nC\n");
+    });
+
+    it("keeps the copy of a note as it is sent", async () => {
+      const w = setup({ "note.md": "start\n" });
+      await w.syncPhone(trim);
+      w.commitThere({ "note.md": "the computer's\n" }, "from the computer");
+      w.writePhone("note.md", "the phone's  \n\n");
+      const result = await w.syncPhone({ ...trim, onConflict: "both" });
+
+      const copy = "note (conflict 2026-11-22 0915).md";
+      assert.deepEqual(result.conflicts, [{ path: "note.md", copy }]);
+      assert.deepEqual([w.readPhone("note.md"), w.readPhone(copy)], ["the computer's\n", "the phone's\n"]);
+      w.pullPc();
+      assert.equal(w.readPc(copy), "the phone's\n");
+      const again = await w.syncPhone({ ...trim, onConflict: "both" });
+      assert.deepEqual([again.uploaded, again.downloaded, again.conflicts], [[], [], []]);
+    });
+
+    it("sends a note as it is when it is not told to trim", async () => {
+      const w = setup({ "note.md": "start\n" });
+      await w.syncPhone();
+      w.writePhone("note.md", "one  \n\n");
+      await w.syncPhone();
+      w.pullPc();
+      assert.equal(w.readPc("note.md"), "one  \n\n");
+    });
+  });
 });

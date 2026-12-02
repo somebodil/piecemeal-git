@@ -21,6 +21,8 @@ export interface Settings {
   maxFileMB: number;
   /** What both sides changed in different places of a text is put together, as git does */
   mergeText: boolean;
+  /** A note that this device changed is sent without the white space at the ends of its lines */
+  trimNotes: boolean;
   /**
    * What becomes of a file that both sides changed and that was not put
    * together. "both": the one of the repository takes the name, and the one
@@ -44,6 +46,7 @@ export const DEFAULTS: Settings = {
   device: "",
   maxFileMB: 20,
   mergeText: true,
+  trimNotes: true,
   onConflict: "later",
   everyMinutes: 0,
   onStart: false,

@@ -10,7 +10,7 @@ type Row = { name: string; desc?: string } & (
   | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device"; placeholder: string }
   | { type: "secret"; key: "tokenSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
-  | { type: "toggle"; key: "onStart" | "mergeText" }
+  | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" }
   /** One of a few: `choices` has what each of them is called, by the word that is kept for it */
   | { type: "choice"; key: "onConflict"; choices: Record<Settings["onConflict"], string> }
   /** A row that holds none of the settings, and is drawn by the tab */
@@ -67,6 +67,12 @@ const GROUPS: { heading?: string; rows: Row[] }[] = [
         name: "When both sides changed a file",
         desc: "For a file that this device and another one both changed, and that was not put together. Always keep both: the version of the repository takes the name, and yours is kept beside it as a copy. Keep mine if it is later: the same, but for one case. If yours was changed later than the one of the repository, yours keeps the name and is sent, and no copy is made. The version of the repository is then in the history of the repository only. Which one is later goes by the time at which the file was last written on this device, and by the time at which the other device synced its change. That is not when the file was edited there. So the wrong one can be taken for the later one where a device synced long after a change, where a program wrote a file again, and where a clock is wrong. Both are always kept for the settings of Obsidian and its plugins, for a file that both sides made anew, and where a time is not known or is ahead of the present.",
         choices: { later: "Keep mine if it is later", both: "Always keep both" },
+      },
+      {
+        type: "toggle",
+        key: "trimNotes",
+        name: "Trim notes before sending",
+        desc: "A note that this device changed is sent without spaces and tabs at the ends of its lines and without empty lines at its end, and ends with one line break. Two spaces that end a line in Markdown go too. The note on this device stays as it is. A note that differs from the version of the repository only by such white space is no change of this device.",
       },
       {
         type: "number",
