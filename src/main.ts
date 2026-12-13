@@ -6,6 +6,7 @@ import { parsePack } from "./git/pack.ts";
 import { fetchPack, remoteOf } from "./git/protocol.ts";
 import {
   CancelledError,
+  type Choice,
   type Conflict,
   conflictsOf,
   type LocalChange,
@@ -837,12 +838,12 @@ export default class PiecemealGitPlugin extends Plugin {
    * sync goes on by itself once none waits.
    * @returns true if it was done
    */
-  async settle(path: string, choice: "theirs" | "mine" | Uint8Array): Promise<boolean> {
+  async settle(path: string, choice: Choice): Promise<boolean> {
     if (this.running) {
       new Notice("A sync is running. Choose again when it is done.");
       return false;
     }
-    if (!(await this.settleOne(path, choice))) {
+    if (!(await this.settleFiles(new Map([[path, choice]])))) {
       return false;
     }
     new Notice(
@@ -871,31 +872,25 @@ export default class PiecemealGitPlugin extends Plugin {
       paths,
       yes: choice === "theirs" ? "Keep the repository's" : "Keep mine",
     }).ask();
-    if (!asked) {
-      return;
-    }
-    let done = 0;
-    for (const path of paths) {
-      if (!(await this.settleOne(path, choice))) {
-        break;
-      }
-      done++;
-    }
-    if (done > 0) {
-      new Notice(`${files(done)} settled.`);
+    if (asked && (await this.settleFiles(new Map(paths.map((path) => [path, choice]))))) {
+      new Notice(`${files(paths.length)} settled.`);
       this.goOn();
     }
   }
 
-  /** Settles one file, and shows what the sync waits for afterwards. Says why where it fails. */
-  private async settleOne(path: string, choice: "theirs" | "mine" | Uint8Array): Promise<boolean> {
+  /**
+   * Settles files all at once, and shows what the sync waits for afterwards.
+   * Says why where it fails: what was settled before that stays settled.
+   */
+  private async settleFiles(choices: Map<string, Choice>): Promise<boolean> {
     const pause = this.pause();
     try {
-      await resolve({ ...this.common().options, beforeWrite: pause.pause }, path, choice);
+      await resolve({ ...this.common().options, beforeWrite: pause.pause }, choices);
       return true;
     } catch (error) {
-      console.error("piecemeal-git: a file could not be settled", error);
-      new Notice(`${path} could not be settled. ${explain(error)}`, 0);
+      console.error("piecemeal-git: files could not be settled", error);
+      const what = choices.size === 1 ? [...choices.keys()][0] : `Of the ${choices.size} files, some`;
+      new Notice(`${what} could not be settled. ${explain(error)}`, 0);
       return false;
     } finally {
       await pause.resume();
@@ -998,7 +993,10 @@ export default class PiecemealGitPlugin extends Plugin {
       }).finally(() => pause.resume());
       this.rewritten += fs.rewritten;
       this.lastResult = result;
-      await this.loadConflicts();
+      // What waits is read where something waits or did: a sync that found nothing of the kind wrote nothing of it
+      if (result.conflicts.length > 0 || this.conflicts.length > 0) {
+        await this.loadConflicts();
+      }
       // A file that stays as it is because the version of the repository is too large to come can be one that was changed here
       if (result.conflicts.length === 0 && result.busy.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
         // All that was changed here is sent, so there is nothing left that differs: known without a look at the vault

@@ -25,7 +25,21 @@ import { TestServer } from "../../tests/server.ts";
 import { type FileStat, VerifiedFs } from "./fs.ts";
 import { BLOCK_START } from "./ignore.ts";
 import { remoteOf } from "./protocol.ts";
-import { CancelledError, conflictsOf, type LocalChanges, localChanges, type Plan, resolve, revert, sync, type SyncOptions, type SyncResult } from "./sync.ts";
+import { CancelledError, type Choice, conflictsOf, type LocalChanges, localChanges, type Plan, resolve, revert, sync, type SyncOptions, type SyncResult } from "./sync.ts";
+
+/** Settles one file that the sync waits for. */
+const resolveOne = (options: SyncOptions, path: string, choice: Choice): Promise<void> => resolve(options, new Map([[path, choice]]));
+
+/** Requests as they are, with the bodies of the ones that ask for contents of files: no depth, and nothing left out. */
+const fetchesOf =
+  (bodies: string[]): SyncOptions["http"] =>
+  (request) => {
+    const body = request.body === undefined ? "" : Buffer.from(request.body).toString("latin1");
+    if (request.url.endsWith("/git-upload-pack") && body.includes("command=fetch") && !body.includes("deepen") && !body.includes("filter")) {
+      bodies.push(body);
+    }
+    return nodeHttp(request);
+  };
 
 describe("sync", () => {
   const server = new TestServer();
@@ -234,7 +248,7 @@ describe("sync", () => {
       discarded[file] = w.readPhone(file);
       await fs.remove(file);
     };
-    await resolve(w.options({ fs }), "both.md", "theirs");
+    await resolveOne(w.options({ fs }), "both.md", "theirs");
     assert.deepEqual(discarded, { "both.md": "the phone's version\n" });
     assert.equal(w.readPhone("both.md"), "the computer's version\n");
     assert.deepEqual(await conflictsOf(w.options()), []);
@@ -250,6 +264,55 @@ describe("sync", () => {
     assert.equal(w.log().length, 3);
   });
 
+  it("settles many files at once, with one request for the versions of the repository, and touches nothing unless each of them waits", async () => {
+    const image = (byte: number): Buffer => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, byte, 10, 1, 10, 2, 10]);
+    const w = setup({ "a.png": image(1), "b.png": image(1), "c.png": image(1), "d.md": "start\n" });
+    await w.syncPhone();
+    w.commitThere({ "a.png": image(2), "b.png": image(4), "c.png": image(2), "d.md": "the computer's\n" }, "from the computer");
+    for (const name of ["a.png", "b.png", "c.png"]) {
+      w.writePhone(name, image(3));
+    }
+    w.writePhone("d.md", "the phone's\n");
+    assert.deepEqual((await w.syncPhone()).conflicts, ["a.png", "b.png", "c.png", "d.md"]);
+    const bytes = (file: string): Buffer => readFileSync(path.join(w.phoneDir, file));
+
+    await assert.rejects(
+      resolve(
+        w.options(),
+        new Map<string, Choice>([
+          ["a.png", "theirs"],
+          ["e.md", "mine"],
+        ]),
+      ),
+      /e\.md does not wait to be settled/,
+    );
+    assert.deepEqual(bytes("a.png"), image(3));
+
+    const fetches: string[] = [];
+    const told: string[][] = [];
+    await resolve(
+      w.options({
+        http: fetchesOf(fetches),
+        beforeWrite: (paths) => {
+          told.push(paths);
+          return Promise.resolve();
+        },
+      }),
+      new Map<string, Choice>([
+        ["a.png", "theirs"],
+        ["b.png", "theirs"],
+        ["c.png", "mine"],
+        ["d.md", "theirs"],
+      ]),
+    );
+    assert.equal(fetches.length, 1);
+    assert.deepEqual(told, [["a.png", "b.png", "d.md"]]);
+    assert.deepEqual([bytes("a.png"), bytes("b.png"), bytes("c.png"), w.readPhone("d.md")], [image(2), image(4), image(3), "the computer's\n"]);
+    assert.deepEqual(await conflictsOf(w.options()), []);
+    const after = await w.syncPhone();
+    assert.deepEqual([after.conflicts, after.downloaded, after.uploaded], [[], [], ["c.png"]]);
+  });
+
   it("sends the version that a person kept, or put together, over the version of the repository", async () => {
     const w = setup({ "kept.md": "start\n", "chosen.md": "one\n" });
     await w.syncPhone();
@@ -261,14 +324,14 @@ describe("sync", () => {
     const result = await w.syncPhone();
     assert.deepEqual(result.conflicts, ["chosen.md", "kept.md"]);
 
-    await resolve(w.options(), "kept.md", "mine");
+    await resolveOne(w.options(), "kept.md", "mine");
     assert.equal(w.readPhone("kept.md"), "the phone's\n");
-    await assert.rejects(resolve(w.options(), "kept.md", "theirs"), /does not wait to be settled/);
+    await assert.rejects(resolveOne(w.options(), "kept.md", "theirs"), /does not wait to be settled/);
     // The other one still waits, and with it everything
     const waiting = await w.syncPhone();
     assert.deepEqual([waiting.conflicts, waiting.uploaded], [["chosen.md"], []]);
 
-    await resolve(w.options(), "chosen.md", new TextEncoder().encode("ONE!\n"));
+    await resolveOne(w.options(), "chosen.md", new TextEncoder().encode("ONE!\n"));
     assert.equal(w.readPhone("chosen.md"), "ONE!\n");
     const after = await w.syncPhone();
     assert.deepEqual([after.conflicts, after.downloaded, after.uploaded.sort()], [[], [], ["chosen.md", "kept.md"]]);
@@ -283,7 +346,7 @@ describe("sync", () => {
     w.commitThere({ "note.md": "the computer's\n" }, "from the computer");
     w.writePhone("note.md", "the phone's\n");
     assert.deepEqual((await w.syncPhone()).conflicts, ["note.md"]);
-    await resolve(w.options(), "note.md", "mine");
+    await resolveOne(w.options(), "note.md", "mine");
     w.commitThere({ "note.md": "the computer's, again\n" }, "again from the computer");
 
     const result = await w.syncPhone();
@@ -291,7 +354,7 @@ describe("sync", () => {
     assert.equal(w.readPhone("note.md"), "the phone's\n");
     const [waiting] = await conflictsOf(w.options());
     assert.equal(waiting.theirs.oid, server.git(path.basename(w.url), "rev-parse", "main:note.md"));
-    await resolve(w.options(), "note.md", "theirs");
+    await resolveOne(w.options(), "note.md", "theirs");
     assert.equal(w.readPhone("note.md"), "the computer's, again\n");
     const after = await w.syncPhone();
     assert.deepEqual([after.conflicts, after.uploaded, after.downloaded], [[], [], []]);
@@ -327,9 +390,12 @@ describe("sync", () => {
     w.pushPc();
     w.writePhone("note.md", text("two", "six from the phone"));
     w.writePhone("한글.md", text("둘", "폰이 고친 여섯"));
-    const result = await w.syncPhone();
+    const fetches: string[] = [];
+    const result = await w.syncPhone({ http: fetchesOf(fetches) });
 
     assert.deepEqual([result.merged.sort(), result.conflicts, result.downloaded], [["note.md", "한글.md"], [], []]);
+    // What the remote holds of the two texts came with one request
+    assert.equal(fetches.length, 1);
     assert.deepEqual(result.uploaded.sort(), ["note.md", "한글.md"]);
     assert.equal(w.readPhone("note.md"), text("two from the computer", "six from the phone"));
     assert.equal(w.readPhone("한글.md"), text("컴퓨터가 고친 둘", "폰이 고친 여섯"));
@@ -408,8 +474,8 @@ describe("sync", () => {
       ],
     );
 
-    await resolve(w.options(), "image.png", "theirs");
-    await resolve(w.options(), "note.md", "mine");
+    await resolveOne(w.options(), "image.png", "theirs");
+    await resolveOne(w.options(), "note.md", "mine");
     assert.deepEqual(readFileSync(path.join(w.phoneDir, "image.png")), image(2));
     const after = await w.syncPhone({ mergeText: false });
     assert.deepEqual([after.conflicts, after.uploaded, after.downloaded], [[], ["note.md"], []]);
@@ -431,7 +497,7 @@ describe("sync", () => {
     assert.deepEqual([result.merged, result.conflicts, result.downloaded, result.uploaded], [[], ["image.png"], [], []]);
     assert.equal(w.readPhone("note.md"), "one\ntwo\nthree\nFOUR\n");
 
-    await resolve(w.options(), "image.png", "mine");
+    await resolveOne(w.options(), "image.png", "mine");
     const after = await w.syncPhone();
     assert.deepEqual([after.merged, after.conflicts, after.uploaded.sort()], [["note.md"], [], ["image.png", "note.md"]]);
     assert.equal(w.readPhone("note.md"), "ONE\ntwo\nthree\nFOUR\n");
@@ -456,8 +522,8 @@ describe("sync", () => {
     assert.deepEqual([result.conflicts, plans], [["pic.png", "text.md"], []]);
 
     // A text that may still be put together is named before that was tried
-    await resolve(w.options(), "pic.png", "theirs");
-    await resolve(w.options(), "text.md", "theirs");
+    await resolveOne(w.options(), "pic.png", "theirs");
+    await resolveOne(w.options(), "text.md", "theirs");
     w.commitThere({ "text.md": "ONE\nthe computer's two\n" }, "again from the computer");
     w.writePhone("text.md", "one\nthe computer's two\nthree\n");
     await assert.rejects(w.syncPhone({ confirm }), CancelledError);
@@ -503,7 +569,7 @@ describe("sync", () => {
     assert.equal(w.readPhone("k.md"), "A\nb\nc\n");
 
     for (const file of ["h.png", "j.png", "k.md"]) {
-      await resolve(w.options(), file, "theirs");
+      await resolveOne(w.options(), file, "theirs");
     }
     const after = await w.syncPhone();
     assert.deepEqual([after.conflicts, after.downloaded, after.uploaded], [[], ["g.png"], []]);
@@ -529,7 +595,7 @@ describe("sync", () => {
     assert.deepEqual([result.conflicts, result.downloaded, result.uploaded], [["big.png"], [], []]);
 
     const asked: string[] = [];
-    await resolve(
+    await resolveOne(
       w.options({
         largeBlob: async (file, to) => {
           asked.push(`${file.path} ${file.size}`);
@@ -678,11 +744,11 @@ describe("sync", () => {
     assert.deepEqual([result.conflicts, result.tooLargeThere, result.uploaded], [["grown.bin"], [], []]);
     assert.equal(sizeThere(), "50000");
     // Too large to come in one piece, with no other way to have it: nothing is touched
-    await assert.rejects(resolve(w.options(), "grown.bin", "theirs"), /too large to come to this device/);
+    await assert.rejects(resolveOne(w.options(), "grown.bin", "theirs"), /too large to come to this device/);
     assert.equal(readFileSync(path.join(w.phoneDir, "grown.bin")).length, 100);
     // Once the limit lets it in, the version of the remote comes
     const raised = { maxFileBytes: 100_000, batchBytes: 100_000 };
-    await resolve(w.options(raised), "grown.bin", "theirs");
+    await resolveOne(w.options(raised), "grown.bin", "theirs");
     assert.equal(readFileSync(path.join(w.phoneDir, "grown.bin")).length, 50_000);
     const after = await w.syncPhone(raised);
     assert.deepEqual([after.conflicts, after.downloaded, after.uploaded, after.tooLargeThere], [[], [], [], []]);
@@ -1090,7 +1156,7 @@ describe("sync", () => {
     assert.deepEqual([w.readPhone("a.md"), w.readPhone("b.md"), w.readPhone("c.md")], ["a of the phone\n", "b\n", "c\n"]);
     assert.deepEqual((await w.syncPhone()).conflicts, ["a.md"]);
 
-    await resolve(w.options(), "a.md", "mine");
+    await resolveOne(w.options(), "a.md", "mine");
     const after = await w.syncPhone();
     assert.deepEqual([after.conflicts, after.deletedHere, after.deletedThere, after.downloaded, after.uploaded.sort()], [[], [], [], [], ["a.md", "c.md"]]);
     w.pullPc();
@@ -2212,7 +2278,7 @@ describe("sync", () => {
       const result = await w.syncPhone(trim);
       assert.deepEqual(result.conflicts, ["note.md"]);
 
-      await resolve(w.options(trim), "note.md", "mine");
+      await resolveOne(w.options(trim), "note.md", "mine");
       const again = await w.syncPhone(trim);
       assert.deepEqual([again.uploaded, again.downloaded, again.conflicts], [["note.md"], [], []]);
       w.pullPc();
