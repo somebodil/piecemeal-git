@@ -77,38 +77,6 @@ export function githubSizes(
 }
 
 /**
- * When the newest commit that changed a path was made, as its committer
- * says, in milliseconds since 1970. The look goes back from a commit, and
- * GitHub answers with that one commit, as `git log -1` would for the path.
- * Null if GitHub does not tell: the sync then asks as git would ask.
- */
-export function githubChangedAt(
-  http: Http,
-  where: GitHubRepo,
-  token: string | undefined,
-): (path: string, commit: string) => Promise<number | null> {
-  return async (path, commit) => {
-    const response = await http({
-      url: `https://api.github.com/repos/${where.owner}/${where.repo}/commits?path=${encodeURIComponent(path)}&sha=${commit}&per_page=1`,
-      method: "GET",
-      headers: headers(token, { Accept: "application/vnd.github+json" }),
-    });
-    if (response.status !== 200) {
-      return null;
-    }
-    try {
-      const listed = JSON.parse(decode(response.body)) as { commit?: { committer?: { date?: string } } }[];
-      const date = Array.isArray(listed) ? listed[0]?.commit?.committer?.date : undefined;
-      const when = typeof date === "string" ? Date.parse(date) : Number.NaN;
-      return Number.isFinite(when) ? when : null;
-    } catch {
-      // Not what GitHub answers with
-      return null;
-    }
-  };
-}
-
-/**
  * Gets a file in pieces of `chunkBytes` and writes them to `path` one after
  * the other. The file is named by a commit and its path there, because the
  * address that takes a file by its id does not give pieces of a private

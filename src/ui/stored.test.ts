@@ -19,14 +19,9 @@ describe("what the plugin keeps on the device", () => {
     assert.deepEqual(stored.state, { last, panelPlaced: true });
   });
 
-  it("lets the version of this device keep the name where it is the later one, unless it is told to always keep both", () => {
-    assert.equal(DEFAULTS.onConflict, "later");
-    assert.equal(readStored({ onConflict: "both" }, null).config.onConflict, "both");
-    assert.equal(readStored({ onConflict: "later" }, null).config.onConflict, "later");
-    // Settings that were kept before there was such a setting, and a word that is none of the two
-    assert.equal(readStored({ mergeText: false }, null).config.onConflict, "later");
-    assert.equal(readStored({ onConflict: "newest" }, null).config.onConflict, "later");
-    assert.equal(readStored({ onConflict: true }, null).config.onConflict, "later");
+  it("leaves out a setting that an earlier version had", () => {
+    // Up to 0.7.1: which version of a file that both sides changed keeps the name
+    assert.deepEqual(readStored({ onConflict: "both", mergeText: false }, null).config, { ...DEFAULTS, mergeText: false });
   });
 
   it("takes only what is a setting, and only of the kind that the setting is", () => {

@@ -43,7 +43,19 @@ export function progressText(progress: Progress): string {
 export function headline(result: SyncResult): string {
   const taken = result.downloaded.length + result.deletedHere.length;
   const sent = result.uploaded.length + result.deletedThere.length;
-  return taken + sent + result.merged.length === 0 ? "Nothing to sync." : `Synced: ${taken} taken, ${sent} sent.`;
+  const none = taken + sent + result.merged.length === 0;
+  const waiting = result.conflicts.length;
+  if (waiting > 0) {
+    // What an attempt did before another device sent something, and the next attempt stopped
+    const before = none ? "" : `Synced in part: ${taken} taken, ${sent} sent. `;
+    return `${before}Stopped: ${files(waiting)} changed on both sides.`;
+  }
+  return none ? "Nothing to sync." : `Synced: ${taken} taken, ${sent} sent.`;
+}
+
+/** What to say of the files that the sync waits for a person to settle. */
+export function waitingFor(paths: string[]): string {
+  return `Changed on both sides, and not put together: ${list(paths)}. Nothing is synced until you choose in the panel what each of them is to hold.`;
 }
 
 /** What a sync did that is good to know, and nothing has to be done about. */
@@ -71,45 +83,11 @@ export function restart(result: SyncResult, configDir: string, unread: (path: st
   return settings ? ["Settings of Obsidian came with it. Close Obsidian and open it again, so that it reads them."] : [];
 }
 
-/** The name of a file, without the folders that it is in. */
-function nameOf(path: string): string {
-  return path.slice(path.lastIndexOf("/") + 1);
-}
-
 /** What a sync left for a person to look at. */
 export function concerns(result: SyncResult): string[] {
   const lines: string[] = [];
-  const laterHere = result.later.filter((item) => item.kept === "here").map((item) => item.path);
-  if (laterHere.length > 0) {
-    lines.push(
-      `Changed on both sides, and yours is the later one: ${list(laterHere)}. Yours keeps the name and was sent. No copy was made: the version of the repository is in its history.`,
-    );
-  }
-  // A version of the repository that did not get into the vault has not taken the name
-  const came = new Set(result.downloaded);
-  const laterThere = result.later.flatMap((item) => (item.kept === "there" && came.has(item.path) ? [item] : []));
-  if (laterThere.length > 0) {
-    lines.push(
-      `Changed on both sides, and the repository's is the later one: ${list(laterThere.map((item) => `${item.path} (yours is now ${nameOf(item.copy)})`))}. The version of the repository has the name now, and yours is kept beside it as a copy.`,
-    );
-  }
-  const told = new Set(laterThere.map((item) => item.path));
-  const both = result.conflicts.filter((item) => came.has(item.path) && !told.has(item.path));
-  if (both.length > 0) {
-    lines.push(
-      `Changed on both sides: ${list(both.map((item) => item.path))}. The version of the repository has the name now, and yours is kept beside it as a copy.`,
-    );
-  }
-  const waiting = result.conflicts.filter((item) => !came.has(item.path));
-  if (waiting.length > 0) {
-    lines.push(
-      `Changed on both sides: ${list(waiting.map((item) => item.path))}. Yours is kept as a copy beside it. The version of the repository did not get the name: it could not be put into the vault this time.`,
-    );
-  }
-  if (result.earlier.length > 0) {
-    lines.push(
-      `Changed on both sides, and yours held what the repository held before: ${list(result.earlier)}. The version of the repository has the name now. No copy was made: what yours held is in the history of the repository.`,
-    );
+  if (result.conflicts.length > 0) {
+    lines.push(waitingFor(result.conflicts));
   }
   if (result.clashes.length > 0) {
     lines.push(

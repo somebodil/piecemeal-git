@@ -1,10 +1,23 @@
 import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TFile, type WorkspaceLeaf } from "obsidian";
 import { VerifiedFs } from "./git/fs.ts";
-import { githubChangedAt, githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
+import { githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
 import { objectId } from "./git/objects.ts";
 import { parsePack } from "./git/pack.ts";
 import { fetchPack, remoteOf } from "./git/protocol.ts";
-import { CancelledError, type LocalChange, localChanges, type Progress, revert, sync, type SyncOptions, type SyncResult, type Version } from "./git/sync.ts";
+import {
+  CancelledError,
+  type Conflict,
+  conflictsOf,
+  type LocalChange,
+  localChanges,
+  type Progress,
+  resolve,
+  revert,
+  sync,
+  type SyncOptions,
+  type SyncResult,
+  type Version,
+} from "./git/sync.ts";
 import { ObsidianFs, obsidianHttp } from "./platform/obsidian.ts";
 import { PluginPause } from "./platform/plugins.ts";
 import { AskModal } from "./ui/ask.ts";
@@ -13,7 +26,7 @@ import { DiffModal } from "./ui/diff.ts";
 import { conflictCopies, isCopy, type Report, SyncView, VIEW_TYPE } from "./ui/report.ts";
 import { SettingsTab } from "./ui/settings.ts";
 import { DEFAULTS, type DeviceState, type Last, readStored, type Settings, SETTINGS_KEY, STATE_KEY } from "./ui/stored.ts";
-import { ago, concerns, explain, headline, list, notes, progressText, restart, worthAsking } from "./ui/words.ts";
+import { ago, concerns, explain, files, headline, list, notes, progressText, restart, worthAsking } from "./ui/words.ts";
 
 const MB = 1024 * 1024;
 /** Where the plugin keeps the commits, the folders and what it last agreed on */
@@ -47,11 +60,17 @@ export default class PiecemealGitPlugin extends Plugin {
   /** What the icon of the ribbon and the status bar say, so that they are drawn anew only when that changes */
   private statusShown = "";
   /**
-   * The paths of the copies that syncs put beside files that both sides
-   * changed. Looked for once among all files of the vault, and kept up from
-   * then on by what Obsidian tells about files that come and go.
+   * The paths of the copies beside a file: what versions up to 0.7.1 kept of
+   * a file that both sides changed, and what the repository has where this
+   * vault has a folder of that name. Looked for once among all files of the
+   * vault, and kept up from then on by what Obsidian tells about files that
+   * come and go.
    */
   readonly copies = new Set<string>();
+  /** The files that both sides changed and that the sync waits for, as they were last read */
+  conflicts: Conflict[] = [];
+  /** The files that the sync waits for, as a sync that started by itself last told of them, so that it does not say so again every few minutes */
+  private toldWaiting = "";
   /** True once the panel was put into a sidebar */
   private panelPlaced = false;
   /** What changed in the vault since the last sync, as of the last look. Null if it was not looked at, or never synced. */
@@ -108,6 +127,7 @@ export default class PiecemealGitPlugin extends Plugin {
         }),
       );
       this.refresh();
+      void this.loadConflicts();
       void this.placePanel();
       // A tab that Obsidian kept for the panel may show after this. Then there is one too many.
       this.registerEvent(
@@ -270,6 +290,9 @@ export default class PiecemealGitPlugin extends Plugin {
       words = this.progress === null ? "Syncing…" : progressText(this.progress);
     } else if (this.config.url === "") {
       words = "No repository yet";
+    } else if (this.conflicts.length > 0) {
+      icon = "alert-circle";
+      words = `Stopped: ${files(this.conflicts.length)} changed on both sides`;
     } else if (last !== null) {
       if (!last.ok) {
         icon = "alert-triangle";
@@ -353,7 +376,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * the repository are, who the commits are by, and what is left out.
    */
   private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes, onConflict } = this.config;
+    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.config;
     const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
     const fs = new VerifiedFs(
       new ObsidianFs(
@@ -399,10 +422,6 @@ export default class PiecemealGitPlugin extends Plugin {
         composeNames: Platform.isIosApp || Platform.isMacOS,
         mergeText,
         trimNotes,
-        onConflict,
-        // Obsidian and its plugins write the files of the settings folder, from what they have in mind
-        writtenByPrograms: (path) => path.startsWith(`${configDir}/`),
-        changedAt: github === null ? undefined : githubChangedAt(obsidianHttp, github, token),
         maxFileBytes: maxFileMB * MB,
         batchBytes: BATCH_BYTES,
         wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
@@ -754,6 +773,144 @@ export default class PiecemealGitPlugin extends Plugin {
     return true;
   }
 
+  /** Reads which files the sync waits for, and shows it. Only the vault is asked. */
+  async loadConflicts(): Promise<void> {
+    if (this.config.url === "") {
+      this.conflicts = [];
+    } else {
+      try {
+        this.conflicts = await conflictsOf(this.common().options);
+      } catch (error) {
+        console.error("piecemeal-git: what the sync waits for could not be read", error);
+      }
+    }
+    this.refresh();
+    this.redraw();
+  }
+
+  /**
+   * Shows how the two versions of a file that the sync waits for differ: the
+   * one of the repository, which is asked for, and the one of this vault.
+   * What settles the file is under the comparison.
+   */
+  openConflict(conflict: Conflict): void {
+    const { path, theirs } = conflict;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    const nothing = new Uint8Array(0);
+    new DiffModal(this.app, {
+      title: path,
+      what: "Changed on both sides: the version of the repository, and yours.",
+      legend: "− is a line of the repository's version, + one of yours. For each change, what is green is kept. Saving puts that into the file, and the sync goes on with it.",
+      waiting: "Asking the repository for its version…",
+      beforeSize: conflict.theirsSize,
+      afterSize: file instanceof TFile ? file.stat.size : null,
+      before: async () => (await this.fromRepository([theirs.oid])).get(theirs.oid)!,
+      after: async () => (await this.contentNow(path)) ?? nothing,
+      actions: [
+        {
+          text: "Keep the repository's",
+          run: async () => {
+            await this.settle(path, "theirs");
+          },
+        },
+        {
+          text: "Keep mine",
+          run: async () => {
+            await this.settle(path, "mine");
+          },
+        },
+      ],
+      choose: {
+        before: "Repository's",
+        after: "Mine",
+        start: 0,
+        save: async (text) => {
+          await this.settle(path, new TextEncoder().encode(text));
+        },
+      },
+    }).open();
+  }
+
+  /**
+   * Says what a file that the sync waits for is to hold: the version of the
+   * repository, the one of this vault, or what a person made of the two. The
+   * sync goes on by itself once none waits.
+   * @returns true if it was done
+   */
+  async settle(path: string, choice: "theirs" | "mine" | Uint8Array): Promise<boolean> {
+    if (this.running) {
+      new Notice("A sync is running. Choose again when it is done.");
+      return false;
+    }
+    if (!(await this.settleOne(path, choice))) {
+      return false;
+    }
+    new Notice(
+      choice === "theirs"
+        ? `${path} holds the repository's version. What it held went where Obsidian puts files that you delete.`
+        : choice === "mine"
+          ? `${path} stays as it is, and is sent.`
+          : `${path} holds what you chose, and is sent. What it held went where Obsidian puts files that you delete.`,
+    );
+    this.goOn();
+    return true;
+  }
+
+  /** Settles every file that the sync waits for in one way, after asking. */
+  async settleAll(choice: "theirs" | "mine"): Promise<void> {
+    const paths = this.conflicts.map((conflict) => conflict.path);
+    if (paths.length === 0 || this.running) {
+      return;
+    }
+    const asked = await new AskModal(this.app, {
+      title: choice === "theirs" ? `Keep the repository's version of these ${paths.length} files?` : `Keep your version of these ${paths.length} files?`,
+      text:
+        choice === "theirs"
+          ? "Each of them is to hold what the repository holds. What they hold now goes where Obsidian puts files that you delete."
+          : "Each of them stays as it is here, and goes to the repository in place of its version, which stays in the history of the repository.",
+      paths,
+      yes: choice === "theirs" ? "Keep the repository's" : "Keep mine",
+    }).ask();
+    if (!asked) {
+      return;
+    }
+    let done = 0;
+    for (const path of paths) {
+      if (!(await this.settleOne(path, choice))) {
+        break;
+      }
+      done++;
+    }
+    if (done > 0) {
+      new Notice(`${files(done)} settled.`);
+      this.goOn();
+    }
+  }
+
+  /** Settles one file, and shows what the sync waits for afterwards. Says why where it fails. */
+  private async settleOne(path: string, choice: "theirs" | "mine" | Uint8Array): Promise<boolean> {
+    const pause = this.pause();
+    try {
+      await resolve({ ...this.common().options, beforeWrite: pause.pause }, path, choice);
+      return true;
+    } catch (error) {
+      console.error("piecemeal-git: a file could not be settled", error);
+      new Notice(`${path} could not be settled. ${explain(error)}`, 0);
+      return false;
+    } finally {
+      await pause.resume();
+      this.changedSince();
+      await this.loadConflicts();
+    }
+  }
+
+  /** Syncs once no file waits any more, which is what the files were settled for. */
+  private goOn(): void {
+    if (this.conflicts.length === 0) {
+      void this.sync();
+    }
+  }
+
   /**
    * The list of the plugins that are on is a file of the vault like any other,
    * and a sync takes the one of the repository. One that came from a device
@@ -841,8 +998,9 @@ export default class PiecemealGitPlugin extends Plugin {
       }).finally(() => pause.resume());
       this.rewritten += fs.rewritten;
       this.lastResult = result;
+      await this.loadConflicts();
       // A file that stays as it is because the version of the repository is too large to come can be one that was changed here
-      if (result.busy.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
+      if (result.conflicts.length === 0 && result.busy.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
         // All that was changed here is sent, so there is nothing left that differs: known without a look at the vault
         this.changes = [];
         this.looked = true;
@@ -861,7 +1019,13 @@ export default class PiecemealGitPlugin extends Plugin {
       };
       this.failedUnasked = false;
       waiting?.hide();
-      this.tell(result, unasked, again);
+      // A sync that started by itself and found the same files waiting as the one before it says nothing more of them
+      const waitingFor = result.conflicts.join("\n");
+      const toldBefore = unasked && waitingFor !== "" && waitingFor === this.toldWaiting && result.downloaded.length + result.uploaded.length === 0;
+      this.toldWaiting = waitingFor;
+      if (!toldBefore) {
+        this.tell(result, unasked, again);
+      }
       return result;
     } catch (error) {
       waiting?.hide();

@@ -11,8 +11,6 @@ type Row = { name: string; desc?: string } & (
   | { type: "secret"; key: "tokenSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" }
-  /** One of a few: `choices` has what each of them is called, by the word that is kept for it */
-  | { type: "choice"; key: "onConflict"; choices: Record<Settings["onConflict"], string> }
   /** A row that holds none of the settings, and is drawn by the tab */
   | { type: "drawn"; key: "check" }
 );
@@ -59,14 +57,7 @@ const GROUPS: { heading?: string; rows: Row[] }[] = [
         type: "toggle",
         key: "mergeText",
         name: "Put texts together",
-        desc: "When this device and another one changed different lines of the same text, both changes are kept in it, as git does. Turned off, or when both changed the same lines, one of the two versions takes the name, as the next setting says.",
-      },
-      {
-        type: "choice",
-        key: "onConflict",
-        name: "When both sides changed a file",
-        desc: "For a file that this device and another one both changed, and that was not put together. Always keep both: the version of the repository takes the name, and yours is kept beside it as a copy. Keep mine if it is later: the same, but for one case. If yours was changed later than the one of the repository, yours keeps the name and is sent, and no copy is made. The version of the repository is then in the history of the repository only. Which one is later goes by the time at which the file was last written on this device, and by the time at which the other device synced its change. That is not when the file was edited there. So the wrong one can be taken for the later one where a device synced long after a change, where a program wrote a file again, and where a clock is wrong. Both are always kept for the settings of Obsidian and its plugins, for a file that both sides made anew, and where a time is not known or is ahead of the present.",
-        choices: { later: "Keep mine if it is later", both: "Always keep both" },
+        desc: "When this device and another one changed different lines of the same text, both changes are kept in it, as git does. Turned off, or when both changed the same lines, the sync stops at the file and waits until you say in the panel which version it is to hold. Until then nothing is synced.",
       },
       {
         type: "toggle",
@@ -146,8 +137,6 @@ export class SettingsTab extends PluginSettingTab {
         return { name, desc, control: { type: "number", key: row.key, min: row.min } };
       case "toggle":
         return { name, desc, control: { type: "toggle", key: row.key } };
-      case "choice":
-        return { name, desc, control: { type: "dropdown", key: row.key, options: row.choices } };
       case "drawn":
         return {
           name,
@@ -184,11 +173,6 @@ export class SettingsTab extends PluginSettingTab {
       settings[row.key] = value;
     } else if (row.type === "toggle") {
       settings[row.key] = value === true;
-    } else if (row.type === "choice") {
-      if (typeof value !== "string" || !Object.hasOwn(row.choices, value)) {
-        return;
-      }
-      settings[row.key] = value as Settings[typeof row.key];
     } else if (row.key === "url") {
       // The address that a host shows for SSH is taken for the one over HTTPS
       settings.url = typeof value === "string" ? httpsAddress(value) : "";
@@ -225,9 +209,6 @@ export class SettingsTab extends PluginSettingTab {
             break;
           case "toggle":
             setting.addToggle((toggle) => toggle.setValue(settings[row.key]).onChange(change));
-            break;
-          case "choice":
-            setting.addDropdown((dropdown) => dropdown.addOptions(row.choices).setValue(settings[row.key]).onChange(change));
             break;
           case "drawn":
             this.draw(row, setting);

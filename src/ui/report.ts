@@ -2,10 +2,14 @@ import { type App, ButtonComponent, ExtraButtonComponent, ItemView, Platform, TF
 import type PiecemealGitPlugin from "../main.ts";
 import { ago, headline } from "./words.ts";
 
-/** What marks the name of the copy that a sync puts beside a file that both sides changed. */
+/**
+ * What marks the name of a copy beside a file: what versions up to 0.7.1 kept
+ * of a file that both sides changed, and what the repository has where the
+ * vault has a folder of that name.
+ */
 const COPY = / \(conflict \d{4}-\d{2}-\d{2} \d{4}(?: \d+)?\)(?=(?:\.[^./]*)?$)/;
 
-/** True for the path of a copy that a sync put beside a file that both sides changed. */
+/** True for the path of a copy beside a file. */
 export function isCopy(path: string): boolean {
   // Most paths have no bracket at all, and a look for one costs far less than the pattern
   return path.includes(" (conflict ") && COPY.test(path);
@@ -24,9 +28,9 @@ export function conflictCopies(app: App): string[] {
 
 /**
  * The state of the sync, drawn into the panel of the sidebar: how the last
- * sync went, a button that starts one, what changed in the vault since, the
- * copies that wait to be looked at, each with the two ways to be done with
- * it, and what the last sync did, file by file.
+ * sync went, a button that starts one, the files that the sync waits for,
+ * each with what settles it, what changed in the vault since the last sync,
+ * the copies beside a file, and what the last sync did, file by file.
  */
 export class Report {
   private readonly app: App;
@@ -114,6 +118,53 @@ export class Report {
         rows.createEl("li", { text: `and ${paths.length - 500} more` });
       }
     });
+  }
+
+  /**
+   * The files that both sides changed and that the sync waits for, each with
+   * the ways to settle it. They come first: nothing is synced until they are done.
+   */
+  private waiting(): void {
+    const { el, plugin } = this;
+    const { conflicts } = plugin;
+    if (conflicts.length === 0) {
+      return;
+    }
+    el.createEl("h4", { text: `Changed on both sides (${conflicts.length})`, cls: "piecemeal-git-failed-text" });
+    el.createEl("p", {
+      text: "This device and another one changed these files, and the two could not be put together. Nothing is synced until you choose for each what it is to hold: the repository's version, yours, or some of each (Compare). Then the sync goes on by itself.",
+      cls: "piecemeal-git-note",
+    });
+    if (conflicts.length > 1) {
+      const all = el.createDiv({ cls: "piecemeal-git-buttons" });
+      new ButtonComponent(all).setButtonText("All: the repository's").onClick(() => {
+        void plugin.settleAll("theirs");
+      });
+      new ButtonComponent(all).setButtonText("All: mine").onClick(() => {
+        void plugin.settleAll("mine");
+      });
+    }
+    for (const conflict of conflicts.slice(0, 200)) {
+      const box = el.createDiv({ cls: "piecemeal-git-copy" });
+      this.path(box.createDiv(), conflict.path);
+      const choice = box.createDiv({ cls: "piecemeal-git-buttons" });
+      // What the two differ in comes first: it is what a choice between them is made by
+      new ButtonComponent(choice)
+        .setButtonText("Compare")
+        .setCta()
+        .onClick(() => {
+          plugin.openConflict(conflict);
+        });
+      new ButtonComponent(choice).setButtonText("Keep the repository's").onClick(async () => {
+        await plugin.settle(conflict.path, "theirs");
+      });
+      new ButtonComponent(choice).setButtonText("Keep mine").onClick(async () => {
+        await plugin.settle(conflict.path, "mine");
+      });
+    }
+    if (conflicts.length > 200) {
+      el.createEl("p", { text: `And ${conflicts.length - 200} more. They show when these are done with.`, cls: "piecemeal-git-note" });
+    }
   }
 
   /** True if the report is on the screen, and not in a sidebar that is closed. */
@@ -268,13 +319,14 @@ export class Report {
         void plugin.sync();
       });
 
+    this.waiting();
     this.changed();
 
     const copies = [...plugin.copies].sort((a, b) => a.localeCompare(b));
     if (copies.length > 0) {
-      el.createEl("h4", { text: `Changed on both sides (${copies.length})` });
+      el.createEl("h4", { text: `Copies beside a file (${copies.length})` });
       el.createEl("p", {
-        text: "Two devices changed these files. The version of the repository took the name, and the one of the device that synced later is beside it as a copy. Compare the two, then keep one. To keep some of each, open the file and put in by hand what you want of the copy, then keep the repository's.",
+        text: "A copy is what the repository has where this vault has a folder of the same name, or, up to version 0.7.1, the other version of a file that two devices changed. Compare the two, then keep one.",
         cls: "piecemeal-git-note",
       });
       for (const path of copies.slice(0, 200)) {
@@ -333,21 +385,6 @@ export class Report {
       this.section("Replaced by the version of the repository", result.replaced, "This vault held them otherwise before its first sync. A note that gave way went where Obsidian puts files that you delete.");
       this.section("Sent to the repository", result.uploaded);
       this.section("Put together", result.merged, "Both sides changed different lines of these texts. They hold both changes now.");
-      this.section(
-        "Changed on both sides: yours kept",
-        result.later.filter((item) => item.kept === "here").map((item) => item.path),
-        "Your version was changed later, so it keeps the name and was sent. No copy was made: the version of the repository is in the history of the repository.",
-      );
-      this.section(
-        "Changed on both sides: the repository's was later",
-        result.later.flatMap((item) => (item.kept === "there" ? [item.copy] : [])),
-        "The version of the repository was changed later, so it has the name now. Yours is kept beside it: these are the copies. Each is in the list above too, where the two can be compared.",
-      );
-      this.section(
-        "Changed on both sides: yours was an earlier version",
-        result.earlier,
-        "What this vault held was, to the byte, what the repository held for the file before. So the version of the repository has the name now, and no copy was made: what this vault held is in the history of the repository.",
-      );
       this.section("Removed from this vault", result.deletedHere, "Removed from the repository by another device. They went where Obsidian puts files that you delete.");
       this.section("Removed from the repository", result.deletedThere);
       this.section("Too large to send", [...result.tooLargeIgnored, ...result.tooLargeChanged], "Above the largest size of the settings. They stay in this vault.");

@@ -1,6 +1,5 @@
 import { decode, encode } from "./bytes.ts";
 import { type FileStat, type Fs, join } from "./fs.ts";
-import { type Change, History } from "./history.ts";
 import { type Http } from "./http.ts";
 import { addToBlock, type Verdict, verdict } from "./ignore.ts";
 import { isText, merge3 } from "./merge.ts";
@@ -60,9 +59,8 @@ export interface SyncOptions {
    */
   composeNames?: boolean;
   /**
-   * False to never put together what both sides made of a text. The version
-   * of the remote then always takes the name, and the one of the vault is
-   * kept beside it, as a copy.
+   * False to never put together what both sides made of a text. Every file
+   * that both sides changed is then a conflict, as one that is not a text is.
    */
   mergeText?: boolean;
   /**
@@ -75,48 +73,6 @@ export interface SyncOptions {
    * space, where that version has none, is no change of this device.
    */
   trimNotes?: boolean;
-  /**
-   * What becomes of a file that both sides changed and that was not put
-   * together. With "both", and without this, the version of the remote takes
-   * the name, and the one of the vault is kept beside it, as a copy.
-   *
-   * With "later", the time of the file in the vault is held against the time
-   * of the newest commit of the remote that changed the file. Where the one
-   * of the vault is the later one, it keeps the name and is sent, and no copy
-   * is made: the version of the remote is in the history of the repository.
-   * Where the one of the remote is the later one, and wherever the two times
-   * are not to be gone by, both are kept as with "both". One more thing can
-   * come of "later": where the commits of the remote were asked for the time,
-   * and tell that the vault holds what the remote held before, the version of
-   * the remote takes the name and no copy is made. The times are not gone by:
-   * - for a file that the two sides have no version of in common: one that
-   *   both made since the last sync, or any file after what was agreed on
-   *   was lost. These may be two files that happen to have one name.
-   * - for a file that `writtenByPrograms` names.
-   * - where a time is not known, where the two are in the same second, and
-   *   where one of them is ahead of the present by more than two minutes,
-   *   which no clock that is right says.
-   * - for a file that a sync that was cut off was about to write, and that
-   *   holds something else than that sync was to put there.
-   */
-  onConflict?: "later" | "both";
-  /**
-   * True for a file that programs write and no person does, as the files of
-   * the settings folder of the app. The time of such a file says when its
-   * bytes were written, and not how new what it holds is: a program writes
-   * what it has in mind over what a sync brought. So such a file is never
-   * held against the time of a commit, and is dealt with as `onConflict`
-   * "both" says.
-   */
-  writtenByPrograms?: (path: string) => boolean;
-  /**
-   * When the newest commit that changed a path was made, as its committer
-   * says, in milliseconds since 1970, if the host has a way of its own to
-   * tell. The look goes back from `commit`. Null if the host does not tell.
-   * Without it, then, and where it fails, the server is asked for its commits
-   * as git would ask.
-   */
-  changedAt?: (path: string, commit: string) => Promise<number | null>;
   /** A file larger than this is neither sent nor asked for in one piece */
   maxFileBytes: number;
   /** Contents of files are asked for, and sent, in batches of about this size */
@@ -179,10 +135,9 @@ export interface Plan {
   /** Files that differ on the two sides at a first sync. The version of the remote takes their place. */
   replace: string[];
   /**
-   * Files that both sides changed. They are put together where they are
-   * texts and it works out. Else the version of the remote takes the name,
-   * with the one of the vault kept beside it as a copy, unless `onConflict`
-   * lets the one of the vault keep the name because it was changed later.
+   * Texts that both sides changed in different places, and that are put
+   * together. A file that both changed and that cannot be put together stops
+   * the sync before it asks (`conflicts`).
    */
   bothChanged: string[];
 }
@@ -204,29 +159,12 @@ export interface SyncResult {
   /** Texts that both sides changed in different places. The vault and the remote now hold both changes. */
   merged: string[];
   /**
-   * Files that both sides changed and that were not put together, where
-   * both versions are kept: the one of the remote has the name, and the one
-   * of this side is at `copy`. Where the one of the remote could not be put
-   * into the vault, it is also in `busy` or `tooLargeThere`, and the name
-   * still holds the one of this side.
+   * Files that both sides changed and that could not be put together, in the
+   * order of the letters. Where there is one, the sync stopped: it took
+   * nothing, sent nothing, and does so until a person said what each of them
+   * is to hold (`resolve`).
    */
-  conflicts: { path: string; copy: string }[];
-  /**
-   * Files that both sides changed, where the two times told which version
-   * was changed later. `kept` is "here" where that is the one of the vault:
-   * it keeps the name and was sent, no copy was made, and the one of the
-   * remote is in the history of the repository only. It is "there" where it
-   * is the one of the remote: that file is in `conflicts` as well, and
-   * `copy` is where the one of the vault is kept.
-   */
-  later: ({ path: string; kept: "here" } | { path: string; kept: "there"; copy: string })[];
-  /**
-   * Files that both sides changed, where the vault held, to the byte, what
-   * the remote held for the file before its newest change. The version of
-   * the remote took the name, and no copy was made: what the vault held is
-   * in the history of the repository.
-   */
-  earlier: string[];
+  conflicts: string[];
   /** Files that differed at the first sync with the remote. The version of the remote took their place. */
   replaced: string[];
   /**
@@ -299,14 +237,26 @@ interface State {
    * this device.
    */
   taking?: Record<string, Entry>;
+  /**
+   * Files that both sides changed and that could not be put together, by
+   * their path: the version of the remote that the one of the vault stands
+   * against. While there is one, a sync takes nothing and sends nothing.
+   */
+  conflicts?: Record<string, Waiting>;
+  /**
+   * True where what was agreed on was lost, and the sync that was to join
+   * the remote anew stopped at a conflict. The next one goes on joining it.
+   */
+  rejoin?: true;
 }
 
-/**
- * A time that is this far ahead of the present is not gone by. No clock
- * that is right says such a time, and a file with a time of next year would
- * win over every change of the other side until then.
- */
-const AHEAD_MS = 2 * 60_000;
+/** The version of the remote that a file of the vault stands against, while the sync waits for a person. */
+interface Waiting extends Entry {
+  /** How large it is, where the remote told. Null where that is not known. */
+  size: number | null;
+  /** The commit of the remote that it was seen in */
+  commit: string;
+}
 
 /**
  * How far apart two changes of a file are at least for its time to differ:
@@ -473,20 +423,7 @@ function stemOf(path: string): { stem: string; ext: string } {
   return dot > slash + 1 ? { stem: path.slice(0, dot), ext: path.slice(dot) } : { stem: path, ext: "" };
 }
 
-/** True if `candidate` is a name that `conflictPath` gives for `path`. */
-function isCopyOf(candidate: string, path: string): boolean {
-  const { stem, ext } = stemOf(path);
-  const start = `${stem} (conflict `;
-  const end = `)${ext}`;
-  return (
-    candidate.length > start.length + end.length &&
-    candidate.startsWith(start) &&
-    candidate.endsWith(end) &&
-    /^\d{4}-\d{2}-\d{2} \d{4}(?: \d+)?$/.test(candidate.slice(start.length, candidate.length - end.length))
-  );
-}
-
-/** A name next to `path` for the other side of a conflict. */
+/** A name next to `path` for what the remote has under it, where the vault has a file and the remote a folder, or the other way round. */
 function conflictPath(path: string, when: Date, taken: (path: string) => boolean): string {
   const { stem, ext } = stemOf(path);
   const pad = (n: number): string => String(n).padStart(2, "0");
@@ -504,14 +441,12 @@ function conflictPath(path: string, when: Date, taken: (path: string) => boolean
  * The device keeps no commits of its own. Every sync compares three things
  * for each path: what both sides last agreed on, what the vault holds now,
  * and what the remote holds now. What changed on one side goes to the other.
- * Where both changed a file and the two cannot be put together, both are
- * kept: the version of the remote takes the name, and the one of the vault
- * is kept beside it under another name. If the sync is told so, the version
- * of the vault keeps the name instead where it is the one that was changed
- * later, and is sent. At the first sync with a remote, a file that differs
- * is replaced by the one of the remote. The changes of the device then
- * become one commit on top of the remote, so the history of the branch
- * stays a line.
+ * Where both changed a file and the two cannot be put together, the sync
+ * stops before it writes or sends anything, and does nothing until a person
+ * said what the file is to hold (`resolve`). At the first sync with a
+ * remote, a file that differs is replaced by the one of the remote. The
+ * changes of the device then become one commit on top of the remote, so the
+ * history of the branch stays a line.
  */
 export async function sync(options: SyncOptions): Promise<SyncResult> {
   /**
@@ -552,13 +487,9 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     carry(done, result);
     done.commit = result.commit;
     // What only the last attempt can tell: it took these, and found them so
-    for (const key of ["downloaded", "deletedHere", "replaced", "earlier", "tooLargeChanged", "tooLargeThere", "sameName", "busy"] as const) {
+    for (const key of ["downloaded", "deletedHere", "replaced", "conflicts", "tooLargeChanged", "tooLargeThere", "sameName", "busy"] as const) {
       done[key] = result[key];
     }
-    // Not a file of which an earlier attempt said that the version of the vault keeps the name, if
-    // the last attempt took the version of the remote for it after all
-    const taken = new Set([...result.downloaded, ...result.conflicts.map((item) => item.path)]);
-    done.later = done.later.filter((item) => item.kept === "there" || !taken.has(item.path));
     return done;
   }
 }
@@ -577,8 +508,6 @@ function carry(done: SyncResult, result: SyncResult): void {
   done.deletedThere = paths(done.deletedThere, result.deletedThere);
   done.merged = paths(done.merged, result.merged);
   done.tooLargeIgnored = paths(done.tooLargeIgnored, result.tooLargeIgnored);
-  done.conflicts = byPath(done.conflicts, result.conflicts);
-  done.later = byPath(done.later, result.later);
   done.clashes = byPath(done.clashes, result.clashes);
   // Before the first attempt that changed a file, and after the last one
   for (const [path, version] of result.versions) {
@@ -718,6 +647,119 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
   return { reverted, left };
 }
 
+/** A file that both sides changed and that could not be put together. The sync waits until a person says what it is to hold. */
+export interface Conflict {
+  path: string;
+  /** The version of the remote, which the one of the vault stands against */
+  theirs: Entry;
+  /** How large the version of the remote is, where the remote told. Null where that is not known. */
+  theirsSize: number | null;
+}
+
+/** What was agreed on last time, or null where nothing can be read. */
+async function readState(fs: Fs, statePath: string): Promise<State | null> {
+  const saved = await fs.read(statePath);
+  if (saved === null) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(decode(saved)) as State;
+    return parsed !== null && typeof parsed === "object" && typeof parsed.tree === "object"
+      ? { ...parsed, stat: parsed.stat ?? {}, absent: parsed.absent ?? {} }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The files that the sync waits for a person to settle, in the order of the letters. Only the vault is asked. */
+export async function conflictsOf(options: SyncOptions): Promise<Conflict[]> {
+  const state = await readState(options.fs, `${options.storeDir}/state.json`);
+  return Object.entries(state?.conflicts ?? {})
+    .map(([path, theirs]) => ({ path, theirs: { oid: theirs.oid, mode: theirs.mode }, theirsSize: theirs.size }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * Settles a file that the sync waits for. Once none waits, the sync goes on.
+ *
+ * - "theirs": the file holds the version of the remote. It is asked of the
+ *   remote, and what the file held goes where a person can get it back,
+ *   where there is such a place.
+ * - "mine": the file stays as it is.
+ * - bytes: the file holds these, as a person made them of the two. What it
+ *   held goes where a person can get it back.
+ *
+ * The version of the remote counts as agreed on afterwards. So the next sync
+ * sends what the file holds where that is something else, on top of that
+ * version, and stops at the file again where the remote changed it once more.
+ */
+export async function resolve(options: SyncOptions, path: string, choice: "theirs" | "mine" | Uint8Array): Promise<void> {
+  const { fs } = options;
+  const statePath = `${options.storeDir}/state.json`;
+  const state = await readState(fs, statePath);
+  const theirs = state?.conflicts?.[path];
+  if (state === null || theirs === undefined) {
+    throw new Error(`${path} does not wait to be settled.`);
+  }
+  const entry: Entry = { oid: theirs.oid, mode: theirs.mode };
+  if (choice !== "mine") {
+    /** What the file is to hold, or null for a version of the remote that comes in pieces */
+    let data: Uint8Array | null = null;
+    if (choice !== "theirs") {
+      data = choice;
+    } else if (theirs.size !== null && theirs.size > options.maxFileBytes) {
+      if (options.largeBlob === undefined) {
+        throw new Error(`The repository's version of ${path} is too large to come to this device.`);
+      }
+    } else {
+      const fetched = await fetchPack(options.http, options.remote, { wants: [theirs.oid] });
+      data = (await parsePack(fetched.pack)).find((object) => object.oid === theirs.oid)?.data ?? null;
+      if (data === null) {
+        throw new Error(`The server did not send the repository's version of ${path}.`);
+      }
+    }
+    await options.beforeWrite?.([path]);
+    // What the file holds now makes room first, so that it can be had back
+    if ((await fs.stat(path)) !== null) {
+      await (fs.discard === undefined ? fs.remove(path) : fs.discard(path));
+    }
+    if (data === null) {
+      // The file is gone now, so if this fails the next sync takes the version of the remote, as it takes any
+      // change of the remote over a removal
+      if (!(await options.largeBlob!({ oid: theirs.oid, size: theirs.size!, commit: theirs.commit, path }, path))) {
+        throw new Error(`The repository's version of ${path} could not be had.`);
+      }
+    } else if (choice === "theirs" && theirs.mode === MODE_LINK && fs.writeLink !== undefined) {
+      await fs.writeLink(path, decode(data));
+    } else {
+      await fs.write(path, data);
+    }
+  }
+  state.tree[path] = entry;
+  delete state.stat[path];
+  delete state.racy?.[path];
+  delete state.absent[path];
+  delete state.large?.[path];
+  delete state.taking?.[path];
+  if (choice === "theirs") {
+    // As agreed on, so that it is not read again: a file that is too large to read could not be
+    const stat = await fs.stat(path);
+    if (stat !== null) {
+      state.stat[path] = stat;
+      if (stat.mtime > Date.now() - RACY_MS) {
+        (state.racy ??= {})[path] = true;
+      }
+    }
+  }
+  const conflicts = state.conflicts!;
+  delete conflicts[path];
+  if (Object.keys(conflicts).length === 0) {
+    delete state.conflicts;
+  }
+  await fs.write(statePath, encode(JSON.stringify(state)));
+}
+
 function emptyResult(): SyncResult {
   return {
     commit: null,
@@ -727,8 +769,6 @@ function emptyResult(): SyncResult {
     deletedThere: [],
     merged: [],
     conflicts: [],
-    later: [],
-    earlier: [],
     replaced: [],
     clashes: [],
     tooLargeIgnored: [],
@@ -981,7 +1021,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     } catch {
       // Cut off, as after an app that was stopped while it wrote. The vault joins the remote anew:
       // nothing is removed on either side. A file that differs may hold what this device changed
-      // since, so the version of the vault is kept beside the one of the remote, as a copy.
+      // since, so it is a conflict, for a person to resolve.
       lost = true;
       log("what was agreed on last time cannot be read: the vault joins the remote anew");
     }
@@ -992,6 +1032,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         );
       }
       state = { ...state, ...parsed, stat: parsed.stat ?? {}, absent: parsed.absent ?? {} };
+      // A sync that joined the remote anew stopped at a conflict: the next one goes on joining it
+      lost = state.rejoin === true;
     }
   }
 
@@ -1045,6 +1087,50 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     }
     local.changes = [...changed.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     return;
+  }
+
+  // --- Files that wait for a person ------------------------------------------
+  // While a file that both sides changed waits for a person to say what it is
+  // to hold, nothing is taken and nothing is sent, and the remote is not
+  // asked. A file that was settled by hand waits no more: it holds the
+  // version of the remote, it holds what was agreed on before, or it is gone.
+  // The first is agreed on now. With the other two the version of the remote
+  // comes with this sync: the vault holds no change of its own, or a removal,
+  // which a change wins over.
+  if (state.conflicts !== undefined) {
+    const still: Record<string, Waiting> = {};
+    for (const [path, theirs] of Object.entries(state.conflicts)) {
+      const before = state.tree[path]?.oid;
+      const size = (await fs.stat(path))?.size;
+      // Too large to read and see what it holds: it waits until a person says so
+      const now = size === undefined || size > options.maxFileBytes ? null : await readHere(path, [theirs.oid, before]);
+      if (size !== undefined && now === null) {
+        still[path] = theirs;
+        continue;
+      }
+      if (now === null || now.oid === before) {
+        continue;
+      }
+      if (now.oid === theirs.oid) {
+        state.tree[path] = { oid: theirs.oid, mode: theirs.mode };
+        delete state.stat[path];
+        delete state.absent[path];
+        continue;
+      }
+      still[path] = theirs;
+    }
+    const left = Object.keys(still).sort();
+    if (left.length > 0) {
+      if (left.length < Object.keys(state.conflicts).length) {
+        state.conflicts = still;
+        await fs.write(statePath, encode(JSON.stringify(state)));
+      }
+      result.conflicts = left;
+      result.commit = state.commit;
+      log(`${left.length} file(s) changed on both sides wait for a person: nothing was synced`);
+      return;
+    }
+    delete state.conflicts;
   }
 
   // --- What the remote holds now --------------------------------------------
@@ -1437,13 +1523,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // was to be written is as the remote had it then, and counts as agreed on.
   /** What a sync is about to write into the vault and has not written yet, by its path */
   const taking = new Map(Object.entries(state.taking ?? {}));
-  /**
-   * Files that a sync that was cut off was about to write, and that hold
-   * something else, and not what was agreed on either. Such a file may be
-   * one that was cut off as it was written, with the time of that moment.
-   * Its time is not gone by.
-   */
-  const unsure = new Set<string>();
   /** Files that hold what a sync that was cut off put there */
   const takenBefore: string[] = [];
   for (const [path, entry] of taking) {
@@ -1456,8 +1535,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       base.set(path, entry);
       here.set(path, entry);
       takenBefore.push(path);
-    } else {
-      unsure.add(path);
     }
   }
   for (const path of takenBefore) {
@@ -1497,64 +1574,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   /** Files that both sides changed, and that may be texts that can be put together */
   const bothChanged: { path: string; b: Entry; h: Entry; t: Entry }[] = [];
   /**
-   * Files that both sides changed and that are not put together, where the
-   * two times may tell which version keeps the name. They are asked for
-   * after the plan was shown.
+   * Files that both sides changed and that cannot be put together, with the
+   * version of the remote. Where there is one, the sync stops before it
+   * writes or sends anything.
    */
-  const unmerged: { path: string; h: Entry; t: Entry }[] = [];
-  /** Files that both sides changed, and that the vault holds the later version of. It keeps the name, and is sent. */
-  const laterHere = new Set<string>();
-  /** Files that both sides changed, where the vault held what the remote held before. The version of the remote takes the name. */
-  const earlier = new Set<string>();
+  const conflicts = new Map<string, Entry>();
   /** Files that differ at a first sync. The version of the remote takes their place. */
   const replaced = new Set<string>();
-  /** Files of the vault that give way to the version of the remote, and go beside it under the name `copy` */
-  const aside: { path: string; copy: string; h: Entry }[] = [];
-  const copyNames = new Set<string>();
-  /**
-   * The files of the vault that may be copies, looked for when the first file
-   * gives way. Every file was looked through for each before, which costs
-   * much where all files give way, as after what was agreed on was lost.
-   */
-  let copiesHere: string[] | null = null;
-  /**
-   * Gives the name to the version of the remote, and keeps the one of the vault beside it.
-   * @returns the name of the copy
-   */
-  const takeTheirs = (path: string, h: Entry, t: Entry): string => {
-    // A sync that was cut off may have made the copy of this very version already
-    copiesHere ??= [...here.keys()].filter((other) => other.includes(" (conflict "));
-    let copy = copiesHere.find((other) => isCopyOf(other, path) && here.get(other)!.oid === h.oid);
-    if (copy === undefined) {
-      copy = conflictPath(path, now, (p) => paths.has(p) || target.has(p) || copyNames.has(p));
-      copyNames.add(copy);
-      aside.push({ path, copy, h });
-    }
-    downloads.push({ path, entry: t });
-    result.conflicts.push({ path, copy });
-    return copy;
-  };
-  /**
-   * True if the two versions of a file that both sides changed may be held
-   * against each other by their times. Else both are kept, whatever the
-   * times are.
-   */
-  const timesMayTell = (path: string, b: Entry | undefined): boolean =>
-    options.onConflict === "later" &&
-    // Without a version that both sides had, these may be two files that happen to have one name: a
-    // note of the day that two devices made, or any file after what was agreed on was lost
-    b !== undefined &&
-    // The time of such a file says when a program wrote it, and not how new what it holds is
-    options.writtenByPrograms?.(path) !== true &&
-    !unsure.has(path);
-  /** Deals with a file that both sides changed and that is not put together. */
-  const notMerged = (path: string, b: Entry | undefined, h: Entry, t: Entry): void => {
-    if (timesMayTell(path, b)) {
-      unmerged.push({ path, h, t });
-    } else {
-      takeTheirs(path, h, t);
-    }
-  };
   /** True if a file is no longer what the scan saw. Such a file is left for the next sync. */
   const changedSinceScan = async (path: string): Promise<boolean> => {
     const seen = stats.get(path);
@@ -1639,39 +1665,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // Never synced with this remote: the remote is right
       downloads.push({ path, entry: t });
       replaced.add(path);
-    } else if (options.mergeText !== false && b !== undefined && isFile(b) && isFile(h) && isFile(t)) {
+    } else if (options.mergeText !== false && b !== undefined && isFile(b) && isFile(h) && isFile(t) && !taking.has(path)) {
+      // Not a file that a sync that was cut off was about to write, and that holds something else:
+      // it may have been cut off as it was written, and what is missing would look like lines taken away
       bothChanged.push({ path, b, h, t });
     } else {
-      notMerged(path, b, h, t);
-    }
-  }
-
-  if (options.confirm !== undefined) {
-    const plan: Plan = {
-      first: first || lost,
-      tracked: base.size,
-      // A file whose times are still to be asked for counts as one that comes: that is what becomes
-      // of it unless the version of the vault turns out to be the later one
-      take: downloads.length + unmerged.length,
-      send: uploads.length,
-      removeHere: removeHere.filter((path) => !absent.has(path)),
-      removeThere: [...removeThere],
-      replace: [...replaced],
-      bothChanged: [...bothChanged.map((item) => item.path), ...result.conflicts.map((item) => item.path), ...unmerged.map((item) => item.path)],
-    };
-    if (!(await options.confirm(plan))) {
-      throw new CancelledError();
-    }
-  }
-  if (options.beforeWrite !== undefined) {
-    const touching = new Set([
-      ...downloads.map((item) => item.path),
-      ...removeHere.filter((path) => !absent.has(path)),
-      ...bothChanged.map((item) => item.path),
-      ...unmerged.map((item) => item.path),
-    ]);
-    if (touching.size > 0) {
-      await options.beforeWrite([...touching]);
+      conflicts.set(path, t);
     }
   }
 
@@ -1679,42 +1678,129 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // As git does it: what the two sides changed in different places of a text
   // is put together, line by line. The device keeps no contents of what was
   // agreed on, so the remote is asked for the text as it was. Where that does
-  // not work out, the file is dealt with as one that is not a text.
-  for (const { path, b, h, t } of bothChanged) {
+  // not work out, the file is a conflict. Every such text is put together
+  // before anything is written, so that a conflict leaves all as it is.
+  /**
+   * Puts together what both sides made of a text. `raw` is what the file of
+   * the vault holds, to be put back where writing fails. Null where that
+   * cannot be done: the text is too large for one request, is no text, or
+   * was changed in the same places on both sides. "busy" for a file that is
+   * not as the scan saw it any more.
+   */
+  const putTogether = async (path: string, b: Entry, h: Entry, t: Entry): Promise<{ raw: Uint8Array; both: Uint8Array } | "busy" | null> => {
     const stat = stats.get(path);
-    /** What the file of the vault holds, to be put back where writing fails */
     const raw = stat === undefined || stat.size > options.batchBytes ? null : await fs.read(path);
     if (raw === null || !isText(raw)) {
-      // Too large for one request, or not a text
-      notMerged(path, b, h, t);
-      continue;
+      return null;
     }
     // What this device made of it, as it is sent
     const { data: ours, oid: oursOid } = await asSent(path, raw, knownOf(path));
     if (oursOid !== h.oid) {
-      result.busy.push(path);
-      continue;
+      return "busy";
     }
-    let both: Uint8Array | null = null;
-    let theirs: Uint8Array | undefined;
     try {
       const fetched = await fetchPack(http, remote, { wants: [b.oid, t.oid] });
       const byOid = new Map((await parsePack(fetched.pack)).map((object) => [object.oid, object.data]));
       const was = byOid.get(b.oid);
-      theirs = byOid.get(t.oid);
-      if (was !== undefined && theirs !== undefined) {
-        both = merge3(was, ours, theirs);
-      }
+      const theirs = byOid.get(t.oid);
+      const both = was === undefined || theirs === undefined ? null : merge3(was, ours, theirs);
+      return both === null ? null : { raw, both };
     } catch (error) {
       // A remote that no longer has the text as it was, after its history was rewritten
       if (!(error instanceof RemoteError) || error instanceof RejectedError) {
         throw error;
       }
+      return null;
     }
-    if (both === null) {
-      notMerged(path, b, h, t);
+  };
+  /**
+   * The texts that are put together, by their path, with what came of them.
+   * Null for one that is put together again when it is written: no more than
+   * a batch is kept in mind until then.
+   */
+  const merging = new Map<string, { raw: Uint8Array; both: Uint8Array } | null>();
+  {
+    let held = 0;
+    for (const { path, b, h, t } of bothChanged) {
+      const made = await putTogether(path, b, h, t);
+      if (made === "busy") {
+        result.busy.push(path);
+      } else if (made === null) {
+        conflicts.set(path, t);
+      } else if (held + made.raw.length + made.both.length <= options.batchBytes) {
+        held += made.raw.length + made.both.length;
+        merging.set(path, made);
+      } else {
+        merging.set(path, null);
+      }
+    }
+  }
+
+  // --- Files that wait for a person ------------------------------------------
+  // A file that both sides changed and that cannot be put together stops the
+  // sync here, before anything is written or sent: what a person says it is
+  // to hold decides, and the rest waits with it. It is noted with the version
+  // of the remote, and every sync stops at it until it is settled (`resolve`).
+  if (conflicts.size > 0) {
+    // So that a person who takes the version of the remote is not sent more than this device takes
+    let sizes = new Map<string, number>();
+    try {
+      sizes = await sizesFor([...conflicts.values()].map((t) => t.oid));
+    } catch (error) {
+      log(`the sizes of the versions of the remote are not known (${error instanceof Error ? error.message : String(error)})`);
+    }
+    const waiting: Record<string, Waiting> = {};
+    for (const path of [...conflicts.keys()].sort()) {
+      const t = conflicts.get(path)!;
+      // There is a version of the remote, so the remote is at a commit
+      waiting[path] = { oid: t.oid, mode: t.mode, size: sizes.get(t.oid) ?? null, commit: thereCommit! };
+    }
+    const next: State = { ...state, conflicts: waiting };
+    if (lost) {
+      next.rejoin = true;
+    }
+    await fs.write(statePath, encode(JSON.stringify(next)));
+    result.conflicts = Object.keys(waiting);
+    result.busy = [];
+    result.commit = state.commit;
+    log(`${conflicts.size} file(s) changed on both sides could not be put together: nothing was synced`);
+    return;
+  }
+
+  if (options.confirm !== undefined) {
+    const plan: Plan = {
+      first: first || lost,
+      tracked: base.size,
+      take: downloads.length,
+      send: uploads.length,
+      removeHere: removeHere.filter((path) => !absent.has(path)),
+      removeThere: [...removeThere],
+      replace: [...replaced],
+      bothChanged: [...merging.keys()],
+    };
+    if (!(await options.confirm(plan))) {
+      throw new CancelledError();
+    }
+  }
+  if (options.beforeWrite !== undefined) {
+    const touching = new Set([...downloads.map((item) => item.path), ...removeHere.filter((path) => !absent.has(path)), ...merging.keys()]);
+    if (touching.size > 0) {
+      await options.beforeWrite([...touching]);
+    }
+  }
+
+  // --- Write what was put together -------------------------------------------
+  for (const { path, b, h, t } of bothChanged) {
+    if (!merging.has(path)) {
       continue;
     }
+    const made = merging.get(path) ?? (await putTogether(path, b, h, t));
+    if (made === null || made === "busy") {
+      // Changed since it was put together, or the remote does not give the text as it was any more
+      result.busy.push(path);
+      continue;
+    }
+    const { raw, both } = made;
     const entry: Entry = { oid: await objectId({ type: "blob", data: both }), mode: h.mode !== b.mode ? h.mode : t.mode };
     if (await changedSinceScan(path)) {
       result.busy.push(path);
@@ -1742,119 +1828,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       uploads.push(path);
     }
     result.merged.push(path);
-  }
-
-  // --- A file that both sides changed, and that was not put together ---------
-  // Both versions are kept: the one of the remote takes the name, and the one
-  // of the vault goes beside it as a copy. Where the sync is told to go by
-  // the times, there is one other outcome: the version of the vault was
-  // changed later, so it keeps the name and is sent, and no copy is made. The
-  // one of the remote is then in the history of the repository. The file of
-  // the vault says when it was changed, and for the remote the newest commit
-  // that changed the file does. Wherever the two do not tell, both are kept.
-  {
-    /** The commits of the remote, asked for when the first file needs them */
-    let history: History | null = null;
-    /**
-     * Which of the two versions of a file was changed later, or null where
-     * the two times do not tell. "earlier" where the vault holds what the
-     * remote held before its newest change, which the commits tell where
-     * they were asked for: then the times have nothing to say.
-     */
-    const laterOf = async (path: string, h: Entry): Promise<"here" | "there" | "earlier" | null> => {
-      const stat = stats.get(path);
-      if (thereCommit === null || stat === undefined || !(stat.mtime > 0)) {
-        return null;
-      }
-      if (stat.mtime > now.getTime() + AHEAD_MS) {
-        log(`${path} was changed on both sides, and its time here is ahead of the present: both are kept`);
-        return null;
-      }
-      let when: number | null = null;
-      try {
-        when = (await options.changedAt?.(path, thereCommit)) ?? null;
-      } catch (error) {
-        // The host has a way of its own and did not answer: the server is asked instead
-        log(`the host did not tell when ${path} was changed (${error instanceof Error ? error.message : String(error)})`);
-      }
-      if (when === null) {
-        let change: Change | null = null;
-        try {
-          history ??= new History(http, remote, store, thereCommit, log);
-          change = await history.lastChange(path);
-        } catch (error) {
-          // Whatever goes wrong with it, the sync goes on: texts were put together and written by now
-          log(`the commits of the remote did not tell when ${path} was changed (${error instanceof Error ? error.message : String(error)})`);
-        }
-        if (change !== null && change.before.includes(h.oid)) {
-          return "earlier";
-        }
-        when = change?.at ?? null;
-      }
-      if (when === null || !Number.isFinite(when)) {
-        log(`${path} was changed on both sides, and when the remote changed it is not known: both are kept`);
-        return null;
-      }
-      if (when > now.getTime() + AHEAD_MS) {
-        log(`${path} was changed on both sides, and the time of its commit is ahead of the present: both are kept`);
-        return null;
-      }
-      // A commit says its time in whole seconds, so the two are held against each other by the second
-      const mine = Math.floor(stat.mtime / 1000);
-      const theirs = Math.floor(when / 1000);
-      return mine > theirs ? "here" : mine < theirs ? "there" : null;
-    };
-    for (const { path, h, t } of unmerged) {
-      const told = await laterOf(path, h);
-      if (told === "here") {
-        laterHere.add(path);
-        uploads.push(path);
-      } else if (told === "earlier") {
-        // Nothing of this device is in it: what it holds is in the history of the repository
-        earlier.add(path);
-        downloads.push({ path, entry: t });
-      } else {
-        const copy = takeTheirs(path, h, t);
-        if (told === "there") {
-          result.later.push({ path, kept: "there", copy });
-        }
-      }
-    }
-  }
-
-  // --- A file that gives way to the version of the remote --------------------
-  // What the vault holds of it is written beside it first, under another
-  // name, and goes to the remote as a new file. Only then does the version of
-  // the remote take the name, so that what this device made is never lost.
-  for (const { path, copy, h } of aside) {
-    // A note goes beside it as it is sent
-    const now = await readHere(path, knownOf(path));
-    let stat: FileStat | null = null;
-    if (now !== null && now.oid === h.oid) {
-      if (now.link && fs.writeLink !== undefined) {
-        await fs.writeLink(copy, decode(now.raw));
-      } else {
-        await fs.write(copy, now.data);
-      }
-      stat = await fs.stat(copy);
-    }
-    if (stat === null) {
-      // Changed since it was looked at, or gone: the file stays as it is, for the next sync
-      const planned = downloads.findIndex((item) => item.path === path);
-      if (planned >= 0) {
-        downloads.splice(planned, 1);
-      }
-      result.conflicts = result.conflicts.filter((item) => item.path !== path);
-      result.later = result.later.filter((item) => item.path !== path);
-      result.busy.push(path);
-      continue;
-    }
-    noteWritten(copy);
-    present.add(copy);
-    here.set(copy, h);
-    stats.set(copy, stat);
-    seenAs.set(copy, h.oid);
-    uploads.push(copy);
   }
 
   // --- A name that is a file on one side and a folder on the other ----------
@@ -2061,9 +2034,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         absent.delete(path);
         taking.delete(path);
         result.uploaded.push(path);
-        if (laterHere.has(path)) {
-          result.later.push({ path, kept: "here" });
-        }
       }
       // Told once they are gone from the remote, which they are with the first commit that was taken
       for (const path of removeThere) {
@@ -2220,9 +2190,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         result.downloaded.push(path);
         if (replaced.has(path)) {
           result.replaced.push(path);
-        }
-        if (earlier.has(path)) {
-          result.earlier.push(path);
         }
       };
       let taken = 0;

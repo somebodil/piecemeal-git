@@ -23,14 +23,6 @@ export interface Settings {
   mergeText: boolean;
   /** A note that this device changed is sent without the white space at the ends of its lines */
   trimNotes: boolean;
-  /**
-   * What becomes of a file that both sides changed and that was not put
-   * together. "both": the one of the repository takes the name, and the one
-   * of this device is kept beside it as a copy. "later": the same, but the
-   * one of this device keeps the name, with no copy, where it was changed
-   * later than the one of the repository.
-   */
-  onConflict: "later" | "both";
   /** A sync starts by itself every so many minutes. 0 for never. */
   everyMinutes: number;
   /** A sync starts by itself when Obsidian has opened the vault */
@@ -47,7 +39,6 @@ export const DEFAULTS: Settings = {
   maxFileMB: 20,
   mergeText: true,
   trimNotes: true,
-  onConflict: "later",
   everyMinutes: 0,
   onStart: false,
 };
@@ -74,20 +65,20 @@ export interface DeviceState {
 export const SETTINGS_KEY = "piecemeal-git-settings";
 export const STATE_KEY = "piecemeal-git-state";
 
-/** The settings that are one of a few words, with the words that each of them can be */
-const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = { onConflict: ["later", "both"] };
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The settings that are in what was kept. What is not there, or is not of the kind that the setting is, is as the plugin comes. */
+/**
+ * The settings that are in what was kept. What is not there, or is not of the
+ * kind that the setting is, is as the plugin comes. What is no setting, as one
+ * that an earlier version had, is left out.
+ */
 function readSettings(kept: Record<string, unknown>): Settings {
   const settings: Record<string, unknown> = { ...DEFAULTS };
   for (const [key, standard] of Object.entries(DEFAULTS)) {
     const value = kept[key];
-    const choices = CHOICES[key as keyof Settings];
-    if (typeof value === typeof standard && (typeof value !== "number" || Number.isFinite(value)) && (choices === undefined || choices.includes(value as string))) {
+    if (typeof value === typeof standard && (typeof value !== "number" || Number.isFinite(value))) {
       settings[key] = value;
     }
   }
