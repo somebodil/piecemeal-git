@@ -23,6 +23,8 @@ export interface Settings {
   mergeText: boolean;
   /** A note that this device changed is sent without the white space at the ends of its lines */
   trimNotes: boolean;
+  /** What this device changes, makes or removes is dropped, and the version of the repository put back */
+  dropLocal: boolean;
   /** A sync starts by itself every so many minutes. 0 for never. */
   everyMinutes: number;
   /** A sync starts by itself when Obsidian has opened the vault */
@@ -39,6 +41,7 @@ export const DEFAULTS: Settings = {
   maxFileMB: 20,
   mergeText: true,
   trimNotes: true,
+  dropLocal: false,
   everyMinutes: 0,
   onStart: false,
 };

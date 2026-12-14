@@ -10,7 +10,7 @@ type Row = { name: string; desc?: string } & (
   | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device"; placeholder: string }
   | { type: "secret"; key: "tokenSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
-  | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" }
+  | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
   /** A row that holds none of the settings, and is drawn by the tab */
   | { type: "drawn"; key: "check" }
 );
@@ -71,6 +71,12 @@ const GROUPS: { heading?: string; rows: Row[] }[] = [
         name: "Largest file to send",
         desc: "In megabytes. A new file above this is not sent. It is written into .gitignore, and you are told. A file of the repository that was left out for its size comes once this lets it in.",
         min: 1,
+      },
+      {
+        type: "toggle",
+        key: "dropLocal",
+        name: "Drop the changes of this device",
+        desc: "For a device that only reads. Nothing that this device changes, makes or removes is sent. Each sync puts the version of the repository back: a changed or removed file holds it again, and a file that the repository does not have goes. A file that another device changed as well takes the version of the repository, and the sync does not stop at it. What gives way goes where Obsidian puts files that you delete. Kept on this device only.",
       },
     ],
   },

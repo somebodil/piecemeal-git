@@ -387,6 +387,11 @@ export class Report {
       this.section("Put together", result.merged, "Both sides changed different lines of these texts. They hold both changes now.");
       this.section("Removed from this vault", result.deletedHere, "Removed from the repository by another device. They went where Obsidian puts files that you delete.");
       this.section("Removed from the repository", result.deletedThere);
+      this.section(
+        "Changes of this device, dropped",
+        result.dropped,
+        "The settings say to drop what this device changes. They hold the version of the repository again, or went where the repository has none. What they held went where Obsidian puts files that you delete.",
+      );
       this.section("Too large to send", [...result.tooLargeIgnored, ...result.tooLargeChanged], "Above the largest size of the settings. They stay in this vault.");
       this.section("Left out of this vault", [...result.tooLargeThere, ...result.sameName], "Too large to get on this device, or named like another file but for capital letters. They stay in the repository as they are. A file of that name that this vault holds stays as it is too.");
       this.section("Left for the next sync", result.busy, "Changed while the sync ran, or could not be written.");

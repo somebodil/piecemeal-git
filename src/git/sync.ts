@@ -73,6 +73,15 @@ export interface SyncOptions {
    * space, where that version has none, is no change of this device.
    */
   trimNotes?: boolean;
+  /**
+   * True on a device whose own changes are all dropped: nothing of what it
+   * changed, made or removed in the vault is sent. A file that it changed or
+   * removed holds the version of the remote again, a file that the remote
+   * does not have goes, and a file that both sides changed is the remote's,
+   * without a stop. What gives way goes where a person can get it back,
+   * where there is such a place.
+   */
+  dropLocal?: boolean;
   /** A file larger than this is neither sent nor asked for in one piece */
   maxFileBytes: number;
   /** Contents of files are asked for, and sent, in batches of about this size */
@@ -185,6 +194,11 @@ export interface SyncResult {
   sameName: string[];
   /** Files that changed while the sync ran. The next sync takes care of them. */
   busy: string[];
+  /**
+   * Files whose changes on this device were dropped (`dropLocal`): they hold
+   * the version of the remote again, or went where the remote has none.
+   */
+  dropped: string[];
   /**
    * What the sync changed in each file that it took, sent, put together or
    * removed, by its path: what the two sides had agreed on for it before the
@@ -487,7 +501,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     carry(done, result);
     done.commit = result.commit;
     // What only the last attempt can tell: it took these, and found them so
-    for (const key of ["downloaded", "deletedHere", "replaced", "conflicts", "tooLargeChanged", "tooLargeThere", "sameName", "busy"] as const) {
+    for (const key of ["downloaded", "deletedHere", "replaced", "conflicts", "tooLargeChanged", "tooLargeThere", "sameName", "busy", "dropped"] as const) {
       done[key] = result[key];
     }
     return done;
@@ -838,6 +852,7 @@ function emptyResult(): SyncResult {
     tooLargeThere: [],
     sameName: [],
     busy: [],
+    dropped: [],
     versions: new Map(),
   };
 }
@@ -1155,7 +1170,10 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // The first is agreed on now. With the other two the version of the remote
   // comes with this sync: the vault holds no change of its own, or a removal,
   // which a change wins over.
-  if (state.conflicts !== undefined) {
+  if (options.dropLocal === true) {
+    // A device that drops its own changes waits for nobody: the version of the remote is what each of them holds
+    delete state.conflicts;
+  } else if (state.conflicts !== undefined) {
     const still: Record<string, Waiting> = {};
     for (const [path, theirs] of Object.entries(state.conflicts)) {
       const before = state.tree[path]?.oid;
@@ -1408,6 +1426,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
    * the size and time of the one of the vault, as the scan found them.
    */
   const largeOther = new Map<string, { sizeKnown: boolean; stat: FileStat }>();
+  /** New files above the limit that a device that drops its own changes removes, with their size and time */
+  const dropLarge = new Map<string, FileStat>();
   /** True if the paths of files that are too large were added to the `.gitignore` of the remote, and not to one of the vault */
   let addedToTheirs = false;
   {
@@ -1460,7 +1480,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         }
       }
     }
-    if (tooLarge.length > 0) {
+    if (tooLarge.length > 0 && options.dropLocal === true) {
+      // Made on this device, so they go with the rest of what it made, and are not written into `.gitignore`
+      for (const path of tooLarge) {
+        dropLarge.set(path, scanned.get(path)!);
+      }
+    } else if (tooLarge.length > 0) {
       gitignore = addToBlock(gitignore, tooLarge);
       await fs.write(".gitignore", encode(gitignore));
       noteWritten(".gitignore");
@@ -1548,6 +1573,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const agreed = base.get(path);
       if (agreed !== undefined && asItWas(path, stat)) {
         here.set(path, agreed);
+      } else if (stat.size > options.maxFileBytes && options.dropLocal === true) {
+        // Changed here, and too large to read: what it holds is not known, and gives way all the same
+        here.set(path, { oid: "", mode: agreed!.mode });
       } else if (stat.size > options.maxFileBytes) {
         // Tracked, changed, and too large to read and send: the remote keeps its version
         // No new size and time are noted, so that every sync says so again
@@ -1641,6 +1669,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const conflicts = new Map<string, Entry>();
   /** Files that differ at a first sync. The version of the remote takes their place. */
   const replaced = new Set<string>();
+  /** Files whose changes on this device give way to the remote (`dropLocal`) */
+  const dropped = new Set<string>();
   /** True if a file is no longer what the scan saw. Such a file is left for the next sync. */
   const changedSinceScan = async (path: string): Promise<boolean> => {
     const seen = stats.get(path);
@@ -1663,10 +1693,10 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const tooLargeHere = largeOther.get(path);
     if (tooLargeHere !== undefined) {
       const theirs = there.get(path);
-      if (first && tooLargeHere.sizeKnown && theirs !== undefined) {
-        // Never synced with this remote: the remote is right, as for any file that differs
+      if ((first || options.dropLocal === true) && tooLargeHere.sizeKnown && theirs !== undefined) {
+        // Never synced with this remote, or on a device that drops its own changes: the remote is right
         downloads.push({ path, entry: theirs });
-        replaced.add(path);
+        (first ? replaced : dropped).add(path);
         // So that it is seen afterwards if the file changed while the sync ran
         stats.set(path, tooLargeHere.stat);
       } else {
@@ -1683,6 +1713,16 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // that it may be run, or that it is a link. The device does not know such things. The remote is right.
       h = t;
       here.set(path, t);
+    }
+    if (options.dropLocal === true && !same(h, b) && !same(h, t) && (t === undefined || inVault(t))) {
+      // What this device changed, made or removed gives way: the vault holds what the remote holds
+      if (t === undefined) {
+        removeHere.push(path);
+      } else {
+        downloads.push({ path, entry: t });
+      }
+      dropped.add(path);
+      continue;
     }
     if (same(h, b)) {
       if (!same(t, b)) {
@@ -1732,6 +1772,11 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     } else {
       conflicts.set(path, t);
     }
+  }
+  for (const [path, stat] of dropLarge) {
+    removeHere.push(path);
+    dropped.add(path);
+    stats.set(path, stat);
   }
 
   // --- A text that both sides changed ----------------------------------------
@@ -2169,7 +2214,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       stats.delete(path);
       agreed.delete(path);
       absent.delete(path);
-      result.deletedHere.push(path);
+      (dropped.has(path) ? result.dropped : result.deletedHere).push(path);
       for (let dir = folderOf(path); dir !== ""; dir = folderOf(dir)) {
         emptied.add(dir);
       }
@@ -2276,12 +2321,16 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
        * deleted, where the app has such a place for it.
        */
       const makeRoom = async (path: string): Promise<void> => {
-        if (replaced.has(path) && fs.discard !== undefined && (await fs.stat(path)) !== null) {
+        if ((replaced.has(path) || dropped.has(path)) && fs.discard !== undefined && (await fs.stat(path)) !== null) {
           await fs.discard(path);
         }
       };
       /** Notes that a file of the remote is in the vault now. */
       const took = (path: string): void => {
+        if (dropped.has(path)) {
+          result.dropped.push(path);
+          return;
+        }
         result.downloaded.push(path);
         if (replaced.has(path)) {
           result.replaced.push(path);
@@ -2424,7 +2473,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     // What the files that this attempt changed held before it and hold now, also where the remote turned
     // away the rest of what it sent: an attempt after it does not tell of what this one did
     const before = (path: string): Entry | null => (Object.hasOwn(state.tree, path) ? state.tree[path] : null);
-    for (const path of [...result.downloaded, ...result.uploaded, ...result.merged, ...result.deletedHere, ...result.deletedThere]) {
+    for (const path of [...result.downloaded, ...result.uploaded, ...result.merged, ...result.deletedHere, ...result.deletedThere, ...result.dropped]) {
       const was = before(path);
       const now = agreed.get(path) ?? null;
       if (!same(was ?? undefined, now ?? undefined)) {

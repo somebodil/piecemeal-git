@@ -348,7 +348,7 @@ export default class PiecemealGitPlugin extends Plugin {
   private tell(result: SyncResult, unasked: boolean, again: string[]): void {
     const calm = [headline(result), ...notes(result), ...again];
     const toLookAt = concerns(result);
-    const taken = result.downloaded.length + result.deletedHere.length + result.merged.length;
+    const taken = result.downloaded.length + result.deletedHere.length + result.merged.length + result.dropped.length;
     if (toLookAt.length === 0) {
       if (!unasked || taken > 0) {
         // What asks a person to do something stays until it is closed
@@ -377,7 +377,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * the repository are, who the commits are by, and what is left out.
    */
   private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.config;
+    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes, dropLocal } = this.config;
     const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
     const fs = new VerifiedFs(
       new ObsidianFs(
@@ -423,6 +423,7 @@ export default class PiecemealGitPlugin extends Plugin {
         composeNames: Platform.isIosApp || Platform.isMacOS,
         mergeText,
         trimNotes,
+        dropLocal,
         maxFileBytes: maxFileMB * MB,
         batchBytes: BATCH_BYTES,
         wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
@@ -915,7 +916,7 @@ export default class PiecemealGitPlugin extends Plugin {
    */
   private async stayOn(result: SyncResult): Promise<void> {
     const path = `${this.app.vault.configDir}/community-plugins.json`;
-    if (!result.downloaded.includes(path) && !result.merged.includes(path)) {
+    if (!result.downloaded.includes(path) && !result.merged.includes(path) && !result.dropped.includes(path)) {
       return;
     }
     try {

@@ -2193,6 +2193,91 @@ describe("sync", () => {
       assert.deepEqual(w.pathsThere(), [whole, apart(whole)].sort());
     });
   });
+  describe("on a device that drops its own changes", () => {
+    const drop: Partial<SyncOptions> = { dropLocal: true };
+    const image = (byte: number): Buffer => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, byte, 10, 1, 10, 2, 10]);
+    /** The files of the phone, with a place for what is discarded, as Obsidian has its trash */
+    const withTrash = (w: ReturnType<typeof setup>) => {
+      const fs = new NodeFs(w.phoneDir) as NodeFs & { discard?: (file: string) => Promise<void> };
+      const trashed: Record<string, string | null> = {};
+      fs.discard = async (file) => {
+        trashed[file] = w.readPhone(file);
+        await fs.remove(file);
+      };
+      return { fs, trashed };
+    };
+
+    it("puts the version of the repository back where the device changed, made or removed a file, and sends nothing", async () => {
+      const w = setup({ "a.md": "a\n", "b.md": "b\n", "c.md": "c\n" });
+      await w.syncPhone();
+      w.commitThere({ "c.md": "c from the computer\n", "d.md": "d\n" }, "from the computer");
+      w.writePhone("a.md", "a of the phone\n");
+      w.removePhone("b.md");
+      w.writePhone("new/e.md", "e\n");
+      const { fs, trashed } = withTrash(w);
+      const result = await w.syncPhone({ ...drop, fs });
+      assert.deepEqual(
+        [result.dropped.sort(), result.downloaded.sort(), result.uploaded, result.deletedHere, result.deletedThere, result.conflicts],
+        [["a.md", "b.md", "new/e.md"], ["c.md", "d.md"], [], [], [], []],
+      );
+      assert.deepEqual(
+        ["a.md", "b.md", "c.md", "d.md", "new/e.md"].map((file) => w.readPhone(file)),
+        ["a\n", "b\n", "c from the computer\n", "d\n", null],
+      );
+      // The folder that the device made goes with its last file
+      assert.equal(existsSync(path.join(w.phoneDir, "new")), false);
+      assert.deepEqual(trashed, { "a.md": "a of the phone\n", "new/e.md": "e\n" });
+      assert.deepEqual(w.log(), ["from the computer", "first"]);
+      const again = await w.syncPhone({ ...drop, fs });
+      assert.deepEqual([again.dropped, again.downloaded, again.uploaded], [[], [], []]);
+    });
+
+    it("takes the version of the repository of a file that both sides changed, without a stop, also of one that waited", async () => {
+      const w = setup({ "note.md": "start\n", "pic.png": image(1) });
+      await w.syncPhone();
+      w.commitThere({ "note.md": "the computer's\n", "pic.png": image(2) }, "from the computer");
+      w.writePhone("note.md", "the phone's\n");
+      w.writePhone("pic.png", image(3));
+      // Without the setting the sync stops at the two
+      assert.deepEqual((await w.syncPhone()).conflicts, ["note.md", "pic.png"]);
+
+      const result = await w.syncPhone(drop);
+      assert.deepEqual([result.conflicts, result.dropped.sort(), result.uploaded, result.merged], [[], ["note.md", "pic.png"], [], []]);
+      assert.equal(w.readPhone("note.md"), "the computer's\n");
+      assert.deepEqual(readFileSync(path.join(w.phoneDir, "pic.png")), image(2));
+      assert.deepEqual(await conflictsOf(w.options()), []);
+
+      // A text that could be put together is not: the change of this device goes
+      w.commitThere({ "note.md": "the computer's\nmore\n" }, "again from the computer");
+      w.writePhone("note.md", "before\nthe computer's\n");
+      const again = await w.syncPhone(drop);
+      assert.deepEqual([again.merged, again.dropped, again.uploaded, again.conflicts], [[], ["note.md"], [], []]);
+      assert.equal(w.readPhone("note.md"), "the computer's\nmore\n");
+      assert.deepEqual(w.log(), ["again from the computer", "from the computer", "first"]);
+    });
+
+    it("drops at a first sync what the vault holds otherwise than the repository", async () => {
+      const w = setup({ "a.md": "a\n" });
+      w.writePhone("a.md", "a of the phone\n");
+      w.writePhone("mine.md", "mine\n");
+      const result = await w.syncPhone(drop);
+      assert.deepEqual([result.uploaded, result.dropped.sort(), result.downloaded], [[], ["a.md", "mine.md"], []]);
+      assert.deepEqual([w.readPhone("a.md"), w.readPhone("mine.md")], ["a\n", null]);
+      assert.deepEqual(w.log(), ["first"]);
+    });
+
+    it("drops a file that is too large to send, and writes nothing into .gitignore", async () => {
+      const w = setup({ "a.md": "a\n" });
+      await w.syncPhone();
+      w.writePhone("big.bin", Buffer.alloc(20_000, 1));
+      w.writePhone("a.md", Buffer.alloc(20_000, 65));
+      const result = await w.syncPhone(drop);
+      assert.deepEqual([result.tooLargeIgnored, result.tooLargeChanged, result.dropped.sort(), result.uploaded], [[], [], ["a.md", "big.bin"], []]);
+      assert.deepEqual([w.readPhone(".gitignore"), w.readPhone("a.md"), w.readPhone("big.bin")], [null, "a\n", null]);
+      const again = await w.syncPhone(drop);
+      assert.deepEqual([again.dropped, again.downloaded, again.uploaded], [[], [], []]);
+    });
+  });
   describe("with notes that are trimmed before they are sent", () => {
     const trim: Partial<SyncOptions> = { trimNotes: true };
     const names = (dir: string): string[] => readdirSync(dir).filter((name) => name !== ".piecemeal").sort();

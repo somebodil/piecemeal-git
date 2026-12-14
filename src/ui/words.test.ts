@@ -68,6 +68,7 @@ describe("the words of the plugin", () => {
       tooLargeThere: [],
       sameName: [],
       busy: [],
+      dropped: [],
       versions: new Map(),
       ...over,
     });
@@ -80,6 +81,12 @@ describe("the words of the plugin", () => {
     assert.equal(headline(result({ uploaded: ["c.md"], conflicts: ["a.md"] })), "Synced in part: 0 taken, 1 sent. Stopped: 1 file changed on both sides.");
     assert.equal(headline(result({ downloaded: ["c.md"], uploaded: ["d.md"] })), "Synced: 1 taken, 1 sent.");
     assert.equal(headline(result({})), "Nothing to sync.");
+    // A device that drops its own changes
+    const dropped = result({ downloaded: ["c.md"], dropped: ["a.md", ".obsidian/app.json"] });
+    assert.equal(headline(dropped), "Synced: 1 taken, 0 sent, 2 dropped.");
+    assert.match(notes(dropped)[0], /^Changes of this device, dropped as the settings say: a\.md, \.obsidian\/app\.json\. /);
+    assert.equal(restart(dropped, ".obsidian").length, 1);
+    assert.deepEqual(concerns(dropped), []);
     assert.match(concerns(result({ clashes: [{ path: "notes", copy: "notes (conflict 2026-11-22 0915)" }] }))[0], /What is here keeps the name/);
     assert.deepEqual(concerns(result({ replaced: ["a.md"] })), []);
     assert.match(notes(result({ replaced: ["a.md", "b.md"] }))[0], /replaced by its version: a\.md, b\.md\.$/);

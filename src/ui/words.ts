@@ -43,14 +43,15 @@ export function progressText(progress: Progress): string {
 export function headline(result: SyncResult): string {
   const taken = result.downloaded.length + result.deletedHere.length;
   const sent = result.uploaded.length + result.deletedThere.length;
-  const none = taken + sent + result.merged.length === 0;
+  const dropped = result.dropped.length;
+  const none = taken + sent + result.merged.length + dropped === 0;
   const waiting = result.conflicts.length;
   if (waiting > 0) {
     // What an attempt did before another device sent something, and the next attempt stopped
     const before = none ? "" : `Synced in part: ${taken} taken, ${sent} sent. `;
     return `${before}Stopped: ${files(waiting)} changed on both sides.`;
   }
-  return none ? "Nothing to sync." : `Synced: ${taken} taken, ${sent} sent.`;
+  return none ? "Nothing to sync." : `Synced: ${taken} taken, ${sent} sent${dropped > 0 ? `, ${dropped} dropped` : ""}.`;
 }
 
 /** What to say of the files that the sync waits for a person to settle. */
@@ -67,6 +68,9 @@ export function notes(result: SyncResult): string[] {
   if (result.replaced.length > 0) {
     lines.push(`Not as the repository has ${result.replaced.length === 1 ? "it" : "them"}, and replaced by its version: ${list(result.replaced)}.`);
   }
+  if (result.dropped.length > 0) {
+    lines.push(`Changes of this device, dropped as the settings say: ${list(result.dropped)}. What they held went where Obsidian puts files that you delete.`);
+  }
   return lines;
 }
 
@@ -79,7 +83,7 @@ export function notes(result: SyncResult): string[] {
  *   since the sync took it. Without it, every file there.
  */
 export function restart(result: SyncResult, configDir: string, unread: (path: string) => boolean = () => true): string[] {
-  const settings = [...result.downloaded, ...result.merged, ...result.deletedHere].some((path) => path.startsWith(`${configDir}/`) && unread(path));
+  const settings = [...result.downloaded, ...result.merged, ...result.deletedHere, ...result.dropped].some((path) => path.startsWith(`${configDir}/`) && unread(path));
   return settings ? ["Settings of Obsidian came with it. Close Obsidian and open it again, so that it reads them."] : [];
 }
 
