@@ -1,5 +1,5 @@
 import { decode, encode } from "./bytes.ts";
-import { type FileStat, type Fs, join } from "./fs.ts";
+import { type FileStat, folderOf, type Fs, join } from "./fs.ts";
 import { type Http } from "./http.ts";
 import { addToBlock, type Verdict, verdict } from "./ignore.ts";
 import { isText, merge3 } from "./merge.ts";
@@ -74,14 +74,20 @@ export interface SyncOptions {
    */
   trimNotes?: boolean;
   /**
-   * True on a device whose own changes are all dropped: nothing of what it
-   * changed, made or removed in the vault is sent. A file that it changed or
+   * True for a file in which the changes of this device are dropped: what it
+   * changed, made or removed there is not sent. A file that it changed or
    * removed holds the version of the remote again, a file that the remote
    * does not have goes, and a file that both sides changed is the remote's,
    * without a stop. What gives way goes where a person can get it back,
    * where there is such a place.
    */
-  dropLocal?: boolean;
+  dropLocal?: (path: string) => boolean;
+  /**
+   * True for a file that is not removed by `dropLocal` where the remote has
+   * none of that name. It stays in the vault, and is not sent. For what this
+   * device needs to go on syncing.
+   */
+  keepHere?: (path: string) => boolean;
   /** A file larger than this is neither sent nor asked for in one piece */
   maxFileBytes: number;
   /** Contents of files are asked for, and sent, in batches of about this size */
@@ -143,6 +149,8 @@ export interface Plan {
   removeThere: string[];
   /** Files that differ on the two sides at a first sync. The version of the remote takes their place. */
   replace: string[];
+  /** Files whose changes on this device are dropped (`dropLocal`). They are in none of the other lists. */
+  drop: string[];
   /**
    * Texts that both sides changed in different places, and that are put
    * together. A file that both changed and that cannot be put together stops
@@ -333,6 +341,9 @@ interface Looked {
   scanned: Map<string, FileStat>;
 }
 
+/** What a file is called while it comes in pieces. One that a stopped sync left behind is no file of the vault. */
+export const PART = ".piecemeal-part";
+
 /** A path that has `.git` as one of its names, in whatever case, as git itself looks for it */
 const DOT_GIT = /(?:^|\/)\.git(?:\/|$)/i;
 
@@ -355,12 +366,6 @@ function isFile(entry: Entry): boolean {
  */
 function inVault(entry: Entry): boolean {
   return isFile(entry) || entry.mode === MODE_LINK;
-}
-
-/** The folder of a path, which is "" for a path at the top. */
-function folderOf(path: string): string {
-  const slash = path.lastIndexOf("/");
-  return slash < 0 ? "" : path.slice(0, slash);
 }
 
 /** All files under a tree, by path, and the ids of the tree and the trees inside it. */
@@ -459,7 +464,7 @@ function conflictPath(path: string, when: Date, taken: (path: string) => boolean
  * stops before it writes or sends anything, and does nothing until a person
  * said what the file is to hold (`resolve`). At the first sync with a
  * remote, a file that differs is replaced by the one of the remote. The
- * changes of the device then become one commit on top of the remote, so the
+ * changes of the device then become commits on top of the remote, so the
  * history of the branch stays a line.
  */
 export async function sync(options: SyncOptions): Promise<SyncResult> {
@@ -562,6 +567,19 @@ export async function localChanges(options: SyncOptions): Promise<LocalChanges> 
   return local;
 }
 
+/** Removes the folders that lost their last file with these files, the innermost first. One that still holds something stays. */
+async function removeEmptied(fs: Fs, paths: string[]): Promise<void> {
+  const dirs = new Set<string>();
+  for (const path of paths) {
+    for (let dir = folderOf(path); dir !== ""; dir = folderOf(dir)) {
+      dirs.add(dir);
+    }
+  }
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    await fs.removeDir(dir);
+  }
+}
+
 /** Moves a file of the vault out of the way, where a person can get it back where there is such a place. */
 async function putAway(fs: Fs, path: string): Promise<void> {
   if ((await fs.stat(path)) !== null) {
@@ -643,13 +661,9 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
   if (touching.length > 0) {
     await options.beforeWrite?.(touching);
   }
-  const emptied = new Set<string>();
   for (const change of changes) {
     if (change.before === null) {
       await putAway(fs, change.path);
-      for (let dir = folderOf(change.path); dir !== ""; dir = folderOf(dir)) {
-        emptied.add(dir);
-      }
       reverted.push(change.path);
       continue;
     }
@@ -665,10 +679,7 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     await writeAs(fs, change.path, change.before.mode, data);
     reverted.push(change.path);
   }
-  // A folder that lost its last file goes too, the innermost first
-  for (const dir of [...emptied].sort((a, b) => b.length - a.length)) {
-    await fs.removeDir(dir);
-  }
+  await removeEmptied(fs, changes.filter((change) => change.before === null).map((change) => change.path));
   return { reverted, left };
 }
 
@@ -870,7 +881,11 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     // At the top of the vault or in any folder of it: what git keeps there is not a part of what
     // it tracks, and no server takes a commit with such a name in it
     DOT_GIT.test(path) ||
+    path.endsWith(PART) ||
     (options.exclude?.(path, isDir) ?? false);
+  /** True if what this device changed in a file gives way. Not in a `.gitignore` that this sync itself wrote into. */
+  const drops = (path: string): boolean =>
+    options.dropLocal?.(path) === true && !(path === ".gitignore" && result.tooLargeIgnored.length > 0);
 
   // --- How the vault spells its names ----------------------------------------
   // Most phones and computers take "a.md" and "A.md" for the same file, and git
@@ -1170,12 +1185,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // The first is agreed on now. With the other two the version of the remote
   // comes with this sync: the vault holds no change of its own, or a removal,
   // which a change wins over.
-  if (options.dropLocal === true) {
-    // A device that drops its own changes waits for nobody: the version of the remote is what each of them holds
-    delete state.conflicts;
-  } else if (state.conflicts !== undefined) {
+  if (state.conflicts !== undefined) {
     const still: Record<string, Waiting> = {};
     for (const [path, theirs] of Object.entries(state.conflicts)) {
+      if (drops(path)) {
+        // Waits for nobody: it is to hold the version of the remote
+        continue;
+      }
       const before = state.tree[path]?.oid;
       const size = (await fs.stat(path))?.size;
       // Too large to read and see what it holds: it waits until a person says so
@@ -1242,6 +1258,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       log(`the remote has no branch ${branch} any more: it starts anew from what the vault holds`);
       state = { version: 1, url: remote.url, branch: "", commit: null, tree: {}, stat: {}, absent: {} };
     }
+  }
+  if (tip === null && options.dropLocal !== undefined) {
+    // Held against nothing, all that the vault holds would be a change of this device, and go
+    throw new Error(
+      `The repository has no branch ${branch}. This device drops its own changes, so its files would all go. Nothing was synced. Look at the branch in the settings, or turn that off to send this vault.`,
+    );
   }
   const base = new Map(Object.entries(state.tree));
   /**
@@ -1326,7 +1348,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // A `.gitignore` of the remote that this sync is about to put into the vault
   // counts in this sync already, as it would after a pull with git. Without
   // that, a vault that meets a repository for the first time would send what
-  // the repository leaves out on purpose.
+  // the repository leaves out on purpose. One whose changes here are dropped
+  // counts as the remote has it, too.
   /** The text of such a file, by its path */
   const rulesToCome = new Map<string, string>();
   {
@@ -1336,14 +1359,15 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         continue;
       }
       const b = base.get(path);
-      if (!first && same(t, b)) {
+      const theirsCounts = first || drops(path);
+      if (!theirsCounts && same(t, b)) {
         // The remote left it as it was: the one of the vault counts, changed or not
         continue;
       }
       const data = await fs.read(path);
       const oid = data === null ? null : await objectId({ type: "blob", data });
       // The same on both sides, or changed here as well: what comes out of the two is not known yet
-      if (oid === t.oid || (!first && oid !== null && oid !== b?.oid)) {
+      if (oid === t.oid || (!theirsCounts && oid !== null && oid !== b?.oid)) {
         continue;
       }
       wants.set(t.oid, [...(wants.get(t.oid) ?? []), path]);
@@ -1426,7 +1450,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
    * the size and time of the one of the vault, as the scan found them.
    */
   const largeOther = new Map<string, { sizeKnown: boolean; stat: FileStat }>();
-  /** New files above the limit that a device that drops its own changes removes, with their size and time */
+  /** New files above the limit whose changes are dropped, so that they are removed, with their size and time */
   const dropLarge = new Map<string, FileStat>();
   /** True if the paths of files that are too large were added to the `.gitignore` of the remote, and not to one of the vault */
   let addedToTheirs = false;
@@ -1456,11 +1480,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     for (const path of found) {
       const stat = scanned.get(path);
       if (stat !== undefined && stat.size > options.maxFileBytes && !base.has(path)) {
-        const was = gone.get(stat.size)?.shift();
+        // A file that is to go is not taken for one that got another name: that would remove the one that is gone from the remote
+        const was = drops(path) ? undefined : gone.get(stat.size)?.shift();
         if (was !== undefined) {
           moved.set(path, base.get(was)!);
         } else if (there.has(path) && isFile(there.get(path)!)) {
           largeOnBoth.push(path);
+        } else if (drops(path)) {
+          dropLarge.set(path, stat);
         } else {
           tooLarge.push(path);
         }
@@ -1480,12 +1507,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         }
       }
     }
-    if (tooLarge.length > 0 && options.dropLocal === true) {
-      // Made on this device, so they go with the rest of what it made, and are not written into `.gitignore`
-      for (const path of tooLarge) {
-        dropLarge.set(path, scanned.get(path)!);
-      }
-    } else if (tooLarge.length > 0) {
+    if (tooLarge.length > 0) {
       gitignore = addToBlock(gitignore, tooLarge);
       await fs.write(".gitignore", encode(gitignore));
       noteWritten(".gitignore");
@@ -1503,7 +1525,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       }
       log(`${tooLarge.length} file(s) are too large to send and were written into .gitignore`);
     }
-    const skip = new Set([...tooLarge, ...largeOther.keys()]);
+    const skip = new Set([...tooLarge, ...dropLarge.keys(), ...largeOther.keys()]);
 
     /** True if a file has the size and time that it had when it was agreed on, so that it need not be read */
     const asItWas = (path: string, stat: FileStat): boolean => {
@@ -1573,13 +1595,18 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const agreed = base.get(path);
       if (agreed !== undefined && asItWas(path, stat)) {
         here.set(path, agreed);
-      } else if (stat.size > options.maxFileBytes && options.dropLocal === true) {
+      } else if (stat.size > options.maxFileBytes && drops(path)) {
         // Changed here, and too large to read: what it holds is not known, and gives way all the same
         here.set(path, { oid: "", mode: agreed!.mode });
       } else if (stat.size > options.maxFileBytes) {
         // Tracked, changed, and too large to read and send: the remote keeps its version
-        // No new size and time are noted, so that every sync says so again
+        // The size and time of what was agreed on stay noted, so that every sync says so again
         here.set(path, agreed!);
+        const before = state.stat[path];
+        if (before !== undefined) {
+          stats.set(path, before);
+          seenAs.set(path, agreed!.oid);
+        }
         result.tooLargeChanged.push(path);
         continue;
       } else {
@@ -1693,8 +1720,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const tooLargeHere = largeOther.get(path);
     if (tooLargeHere !== undefined) {
       const theirs = there.get(path);
-      if ((first || options.dropLocal === true) && tooLargeHere.sizeKnown && theirs !== undefined) {
-        // Never synced with this remote, or on a device that drops its own changes: the remote is right
+      if ((first || drops(path)) && tooLargeHere.sizeKnown && theirs !== undefined) {
+        // Never synced with this remote, or the changes of this device are dropped: the remote is right
         downloads.push({ path, entry: theirs });
         (first ? replaced : dropped).add(path);
         // So that it is seen afterwards if the file changed while the sync ran
@@ -1714,8 +1741,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       h = t;
       here.set(path, t);
     }
-    if (options.dropLocal === true && !same(h, b) && !same(h, t) && (t === undefined || inVault(t))) {
+    if (drops(path) && !same(h, b) && !same(h, t)) {
       // What this device changed, made or removed gives way: the vault holds what the remote holds
+      if (t === undefined ? options.keepHere?.(path) === true : !inVault(t)) {
+        // Neither sent nor removed. So is a file where the remote has a repository inside the repository.
+        continue;
+      }
       if (t === undefined) {
         removeHere.push(path);
       } else {
@@ -1743,6 +1774,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       if (h === undefined) {
         target.delete(path);
         removeThere.push(path);
+      } else if (t !== undefined && inVault(t) && absent.has(path)) {
+        // A new file under the name of one that was left out of the vault, and that this device never held
+        conflicts.set(path, t);
       } else {
         uploads.push(path);
       }
@@ -1911,11 +1945,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const plan: Plan = {
       first: first || lost,
       tracked: base.size,
-      take: downloads.length,
+      take: downloads.filter((item) => !dropped.has(item.path)).length,
       send: uploads.length,
-      removeHere: removeHere.filter((path) => !absent.has(path)),
+      removeHere: removeHere.filter((path) => !absent.has(path) && !dropped.has(path)),
       removeThere: [...removeThere],
       replace: [...replaced],
+      drop: [...dropped],
       bothChanged: [...merging.keys()],
     };
     if (!(await options.confirm(plan))) {
@@ -2198,7 +2233,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     }
 
     // --- Take what the remote changed ---------------------------------------
-    const emptied = new Set<string>();
+    const removed: string[] = [];
     for (const path of removeHere) {
       if (absent.has(path)) {
         // Never was in the vault. What the vault has under that name, if anything, is another file.
@@ -2215,14 +2250,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       agreed.delete(path);
       absent.delete(path);
       (dropped.has(path) ? result.dropped : result.deletedHere).push(path);
-      for (let dir = folderOf(path); dir !== ""; dir = folderOf(dir)) {
-        emptied.add(dir);
-      }
+      removed.push(path);
     }
-    // A folder that lost its last file goes too, the innermost first. One that still holds something stays.
-    for (const dir of [...emptied].sort((a, b) => b.length - a.length)) {
-      await fs.removeDir(dir);
-    }
+    await removeEmptied(fs, removed);
 
     // What is about to be written is noted first. If the sync is stopped from here on, the next one
     // knows the files that this one wrote, although they are not what was agreed on and have a new time.
@@ -2316,8 +2346,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         return true;
       };
       /**
-       * At a first sync, what the vault holds under the name of a file of the
-       * remote makes room for it. It goes where the app keeps what a person
+       * What the vault holds under the name of a file of the remote makes room
+       * for it, at a first sync and where changes are dropped. It goes where the app keeps what a person
        * deleted, where the app has such a place for it.
        */
       const makeRoom = async (path: string): Promise<void> => {

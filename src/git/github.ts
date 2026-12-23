@@ -2,13 +2,12 @@ import { decode, encode } from "./bytes.ts";
 import { type Fs } from "./fs.ts";
 import { type Http, type HttpResponse } from "./http.ts";
 import { Sha1 } from "./sha1.ts";
-import { type LargeFile } from "./sync.ts";
+import { type LargeFile, PART } from "./sync.ts";
 
 /**
  * What GitHub offers beside the git protocol, and what makes two things
  * possible there that the protocol alone does not: to know the size of a
- * file before asking for it, and to get a large file in pieces. It also
- * tells in one answer when a file was last changed, however far back.
+ * file before asking for it, and to get a large file in pieces.
  */
 export interface GitHubRepo {
   owner: string;
@@ -84,6 +83,9 @@ export function githubSizes(
  *
  * The pieces are added up to the id that git gives the file, and a file with
  * another id is not put into the vault.
+ *
+ * False if the host does not have the file in pieces. It throws where the
+ * host cannot answer now, so that the file is asked for again.
  */
 export function githubLargeBlob(
   http: Http,
@@ -98,7 +100,7 @@ export function githubLargeBlob(
     if (broken) {
       return false;
     }
-    const part = `${path}.piecemeal-part`;
+    const part = path + PART;
     await fs.remove(part);
     const encoded = file.path.split("/").map(encodeURIComponent).join("/");
     const extra: Record<string, string> = token !== undefined && token !== "" ? { Authorization: `token ${token}` } : {};
@@ -114,6 +116,9 @@ export function githubLargeBlob(
       if (response.status !== 206 || response.body.length !== last - at + 1) {
         broken = response.status === 200;
         await fs.remove(part);
+        if (response.status === 429 || response.status >= 500) {
+          throw new Error(`GitHub: a large file could not be read (${response.status})`);
+        }
         return false;
       }
       hash.update(response.body);

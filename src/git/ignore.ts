@@ -1,9 +1,6 @@
 export const BLOCK_START = "# >>> Piecemeal Git: too large to send from this device";
 export const BLOCK_END = "# <<< Piecemeal Git";
 
-/** Says if `.gitignore` leaves a path out. A folder is asked about with `isDir`. */
-export type Ignores = (path: string, isDir: boolean) => boolean;
-
 /**
  * What one `.gitignore` says about a path, which is relative to the folder of
  * that file: true to leave it out, false to keep it after all, and undefined
@@ -21,7 +18,7 @@ interface Rule {
 
 const REGEX_SPECIAL = /[.*+?^${}()|[\]\\/]/g;
 
-/** One line of `.gitignore` as a rule, or null for a comment or an empty line. */
+/** One line of `.gitignore` as a rule, or null for a comment, an empty line, and one that can match nothing. */
 function compile(raw: string): Rule | null {
   let line = raw.replace(/\r$/, "");
   // Spaces at the end do not count, unless a backslash keeps the last one
@@ -95,7 +92,12 @@ function compile(raw: string): Rule | null {
     }
   }
   const whole = (body: string): RegExp => new RegExp(anchored ? `^${body}$` : `^(?:.*/)?${body}$`);
-  return { negated, dirOnly, regex: whole(out), folder: folder === undefined ? undefined : whole(folder) };
+  try {
+    return { negated, dirOnly, regex: whole(out), folder: folder === undefined ? undefined : whole(folder) };
+  } catch {
+    // Letters from one to an earlier one, as in `[z-a]`, which fit nothing for git either
+    return null;
+  }
 }
 
 /** The lines of one `.gitignore`. The last line that matches a path decides. */
@@ -115,22 +117,6 @@ export function verdict(gitignore: string): Verdict {
       }
     }
     return ignored;
-  };
-}
-
-/**
- * Reads a `.gitignore` the way git does: the last line that matches decides,
- * and what is inside an ignored folder cannot be brought back.
- */
-export function matcher(gitignore: string): Ignores {
-  const decide = verdict(gitignore);
-  return (path, isDir) => {
-    for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
-      if (decide(path.slice(0, slash), true) === true) {
-        return true;
-      }
-    }
-    return decide(path, isDir) === true;
   };
 }
 

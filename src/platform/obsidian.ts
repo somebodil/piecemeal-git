@@ -1,16 +1,11 @@
 import { type DataAdapter, requestUrl } from "obsidian";
 import pako from "pako";
-import { type FileStat, type Fs } from "../git/fs.ts";
+import { type FileStat, folderOf, type Fs } from "../git/fs.ts";
 import { type Http } from "../git/http.ts";
 
 /** The bytes as a buffer of their own, which is what Obsidian takes. */
 function toBuffer(data: Uint8Array): ArrayBuffer {
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-}
-
-function parent(path: string): string {
-  const slash = path.lastIndexOf("/");
-  return slash < 0 ? "" : path.slice(0, slash);
 }
 
 /**
@@ -46,7 +41,7 @@ export class ObsidianFs implements Fs {
     if (this.made.has(dir)) {
       return;
     }
-    await this.mkdirs(parent(dir));
+    await this.mkdirs(folderOf(dir));
     if (!(await this.adapter.exists(dir))) {
       await this.adapter.mkdir(dir);
     }
@@ -67,12 +62,12 @@ export class ObsidianFs implements Fs {
   }
 
   async write(path: string, data: Uint8Array): Promise<void> {
-    await this.mkdirs(parent(path));
+    await this.mkdirs(folderOf(path));
     await this.adapter.writeBinary(path, toBuffer(data));
   }
 
   async append(path: string, data: Uint8Array): Promise<void> {
-    await this.mkdirs(parent(path));
+    await this.mkdirs(folderOf(path));
     await this.adapter.appendBinary(path, toBuffer(data));
   }
 
@@ -98,7 +93,7 @@ export class ObsidianFs implements Fs {
   }
 
   async rename(from: string, to: string): Promise<void> {
-    await this.mkdirs(parent(to));
+    await this.mkdirs(folderOf(to));
     await this.adapter.rename(from, to);
   }
 
@@ -145,9 +140,5 @@ export const obsidianHttp: Http = async (request) => {
   if (body.length > 2 && body[0] === 0x1f && body[1] === 0x8b) {
     body = pako.ungzip(body);
   }
-  const headers: Record<string, string> = {};
-  for (const [name, value] of Object.entries(response.headers)) {
-    headers[name.toLowerCase()] = value;
-  }
-  return { status: response.status, headers, body };
+  return { status: response.status, body };
 };

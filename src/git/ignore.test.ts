@@ -4,7 +4,23 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { addToBlock, BLOCK_END, BLOCK_START, escapePattern, matcher } from "./ignore.ts";
+import { addToBlock, BLOCK_END, BLOCK_START, escapePattern, verdict } from "./ignore.ts";
+
+/**
+ * Reads a `.gitignore` the way git does: the last line that matches decides,
+ * and what is inside an ignored folder cannot be brought back.
+ */
+function matcher(gitignore: string): (path: string, isDir: boolean) => boolean {
+  const decide = verdict(gitignore);
+  return (path, isDir) => {
+    for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
+      if (decide(path.slice(0, slash), true) === true) {
+        return true;
+      }
+    }
+    return decide(path, isDir) === true;
+  };
+}
 
 describe("escapePattern", () => {
   it("matches the one path, also when its name has characters that mean something", () => {
@@ -37,7 +53,12 @@ describe("addToBlock", () => {
   });
 });
 
-describe("matcher", () => {
+describe("verdict", () => {
+  it("takes a line that can match nothing for none", () => {
+    assert.equal(matcher("[z-a].md\n*.tmp\n")("x.tmp", false), true);
+    assert.equal(matcher("[z-a].md\n")("z.md", false), false);
+  });
+
   it("decides as git does", () => {
     const gitignore = [
       "# a comment",

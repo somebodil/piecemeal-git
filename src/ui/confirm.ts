@@ -24,10 +24,11 @@ export class ConfirmModal extends Modal {
   override onOpen(): void {
     const { contentEl, plan } = this;
     this.modalEl.addClass("piecemeal-git-modal");
-    this.setTitle(plan.first ? "First sync with this repository" : "This sync removes many files");
+    this.setTitle(plan.first ? "First sync with this repository" : "This sync removes or replaces many files");
     if (plan.first) {
+      const rest = "each gets what only the other has. A file that both have is as the repository has it afterwards.";
       contentEl.createEl("p", {
-        text: "This vault and the repository have not been synced before. Nothing is removed on either side: each gets what only the other has. A file that both have is as the repository has it afterwards.",
+        text: `This vault and the repository have not been synced before. ${plan.drop.length > 0 ? `But for the changes of this device that are dropped, ${rest}` : `Nothing is removed on either side: ${rest}`}`,
       });
     }
     const rows = contentEl.createEl("ul", { cls: "piecemeal-git-plan" });
@@ -62,8 +63,14 @@ export class ConfirmModal extends Modal {
     }
     if (plan.bothChanged.length > 0) {
       row(
-        `${say(plan.bothChanged.length, "was", "were")} changed on both sides. Texts are put together where that works out. Otherwise the version of the repository takes the name, with yours kept beside it as a copy. If the settings say so, yours keeps the name instead where it was changed later.`,
+        `${say(plan.bothChanged.length, "was", "were")} changed on both sides, in different places. Both changes are put together.`,
         plan.bothChanged,
+      );
+    }
+    if (plan.drop.length > 0) {
+      row(
+        `${say(plan.drop.length, "was", "were")} changed, made or removed on this device, and the settings say to drop that: this vault holds what the repository holds afterwards. What gives way goes where Obsidian puts the files that you delete.`,
+        plan.drop,
       );
     }
     if (plan.removeHere.length > 0) {

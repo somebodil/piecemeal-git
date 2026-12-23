@@ -34,7 +34,8 @@ export class NodeFs implements Fs {
 
   async readLink(p: string): Promise<string | null> {
     try {
-      return await fsp.readlink(this.abs(p));
+      // Windows says where a link points with its own separator, and git does not
+      return (await fsp.readlink(this.abs(p))).replaceAll(path.sep, "/");
     } catch {
       return null;
     }
@@ -112,13 +113,8 @@ export const nodeHttp: Http = async (request) => {
     headers: request.headers,
     body: request.body as Uint8Array<ArrayBuffer> | undefined,
   });
-  const headers: Record<string, string> = {};
-  response.headers.forEach((value, name) => {
-    headers[name.toLowerCase()] = value;
-  });
   return {
     status: response.status,
-    headers,
     body: new Uint8Array(await response.arrayBuffer()),
   };
 };

@@ -1,4 +1,5 @@
 import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TFile, type WorkspaceLeaf } from "obsidian";
+import { droppedPaths } from "./git/drop.ts";
 import { VerifiedFs } from "./git/fs.ts";
 import { githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
 import { objectId } from "./git/objects.ts";
@@ -377,7 +378,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * the repository are, who the commits are by, and what is left out.
    */
   private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes, dropLocal } = this.config;
+    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.config;
     const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
     const fs = new VerifiedFs(
       new ObsidianFs(
@@ -423,7 +424,6 @@ export default class PiecemealGitPlugin extends Plugin {
         composeNames: Platform.isIosApp || Platform.isMacOS,
         mergeText,
         trimNotes,
-        dropLocal,
         maxFileBytes: maxFileMB * MB,
         batchBytes: BATCH_BYTES,
         wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
@@ -567,6 +567,7 @@ export default class PiecemealGitPlugin extends Plugin {
               save: async (text) => {
                 await this.put(change.path, new TextEncoder().encode(text));
                 new Notice(`${change.path} holds what you chose. What it held went where Obsidian puts files that you delete.`);
+                return true;
               },
             }
           : undefined,
@@ -741,9 +742,11 @@ export default class PiecemealGitPlugin extends Plugin {
         after: "The copy's",
         start: 0,
         save: async (text) => {
-          if (await this.takeCopy(copy, original, new TextEncoder().encode(text).buffer)) {
+          const taken = await this.takeCopy(copy, original, new TextEncoder().encode(text).buffer);
+          if (taken) {
             new Notice(`${original} holds what you chose, and the copy is gone. The next sync sends it.`);
           }
+          return taken;
         },
       },
     }).open();
@@ -826,9 +829,7 @@ export default class PiecemealGitPlugin extends Plugin {
         before: "Repository's",
         after: "Mine",
         start: 0,
-        save: async (text) => {
-          await this.settle(path, new TextEncoder().encode(text));
-        },
+        save: (text) => this.settle(path, new TextEncoder().encode(text)),
       },
     }).open();
   }
@@ -963,8 +964,13 @@ export default class PiecemealGitPlugin extends Plugin {
     const pause = this.pause();
     try {
       const { fs, options } = this.common();
+      const { dropLocal, dropPaths } = this.config;
+      const { configDir } = this.app.vault;
       const result = await sync({
         ...options,
+        dropLocal: dropLocal ? droppedPaths(dropPaths) : undefined,
+        // Without this plugin, and the list that turns it on, there would be no next sync
+        keepHere: (path) => path === `${configDir}/community-plugins.json` || path.startsWith(`${configDir}/plugins/${this.manifest.id}/`),
         beforeWrite: pause.pause,
         onProgress: (progress) => {
           this.progress = progress;

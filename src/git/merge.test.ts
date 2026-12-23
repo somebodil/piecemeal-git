@@ -20,6 +20,11 @@ describe("merge3", () => {
     assert.equal(merged(base, "one\nthree\nfour\nfive\n", "one\ntwo\nthree\nfour\nand a half\nfive\n"), "one\nthree\nfour\nand a half\nfive\n");
   });
 
+  it("puts together a text of more lines than a call takes arguments", () => {
+    const many = "line\n".repeat(190_000);
+    assert.equal(merged(`${many}end\n`, `first\n${many}end\n`, `${many}END\n`), `first\n${many}END\n`);
+  });
+
   it("takes a change that both sides made once", () => {
     assert.equal(merged(base, "one\n2\nthree\nfour\nfive\n", "one\n2\nthree\nfour\nfive\n"), "one\n2\nthree\nfour\nfive\n");
     assert.equal(merged(base, "one\n2\nthree\nfour\nfive\nsix\n", "one\n2\nthree\nfour\nfive\n"), "one\n2\nthree\nfour\nfive\nsix\n");

@@ -21,15 +21,13 @@ export class ObjectStore {
     return `${this.dir}/objects/${oid.slice(0, 2)}/${oid.slice(2)}`;
   }
 
-  async write(object: GitObject, oid?: string): Promise<string> {
-    const id = oid ?? (await objectId(object));
-    if (!this.cache.has(id)) {
-      if ((await this.fs.stat(this.path(id))) === null) {
-        await this.fs.write(this.path(id), deflate(wrap(object)));
+  async write(object: GitObject, oid: string): Promise<void> {
+    if (!this.cache.has(oid)) {
+      if ((await this.fs.stat(this.path(oid))) === null) {
+        await this.fs.write(this.path(oid), deflate(wrap(object)));
       }
-      this.cache.set(id, object);
+      this.cache.set(oid, object);
     }
-    return id;
   }
 
   async read(oid: string): Promise<GitObject | null> {

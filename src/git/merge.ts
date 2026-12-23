@@ -189,12 +189,13 @@ export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): 
     return null;
   }
 
-  const out: string[] = [];
+  // Runs of lines, not lines: a call takes only so many arguments, and a text can have more lines than that
+  const out: string[][] = [];
   let at = 0;
   let i = 0;
   let j = 0;
   const take = (change: Change, from: string[]): void => {
-    out.push(...baseLines.slice(at, change.oldStart), ...from.slice(change.newStart, change.newEnd));
+    out.push(baseLines.slice(at, change.oldStart), from.slice(change.newStart, change.newEnd));
     at = change.oldEnd;
   };
   while (i < mine.length || j < yours.length) {
@@ -226,8 +227,8 @@ export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): 
       j++;
     }
   }
-  out.push(...baseLines.slice(at));
-  return encode(out.join(""));
+  out.push(baseLines.slice(at));
+  return encode(out.flat().join(""));
 }
 
 /** Two texts, line by line, and what changed from the first to the second. */

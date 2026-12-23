@@ -38,13 +38,15 @@ describe("the words of the plugin", () => {
   });
 
   it("asks before a first sync of two sides that both hold files, and before many files go", () => {
-    const plan = (over: Partial<Plan>): Plan => ({ first: false, tracked: 100, take: 0, send: 0, removeHere: [], removeThere: [], replace: [], bothChanged: [], ...over });
+    const plan = (over: Partial<Plan>): Plan => ({ first: false, tracked: 100, take: 0, send: 0, removeHere: [], removeThere: [], replace: [], drop: [], bothChanged: [], ...over });
     const paths = (n: number): string[] => Array.from({ length: n }, (_, i) => `note ${i}.md`);
     assert.equal(worthAsking(plan({ first: true, take: 300 })), false);
     assert.equal(worthAsking(plan({ first: true, send: 300 })), false);
     assert.equal(worthAsking(plan({ first: true, take: 300, send: 2 })), true);
     // Nothing to send, but files of the vault give way to those of the repository
     assert.equal(worthAsking(plan({ first: true, take: 300, replace: paths(3) })), true);
+    assert.equal(worthAsking(plan({ first: true, take: 300, drop: paths(1) })), true);
+    assert.equal(worthAsking(plan({ drop: paths(30) })), true);
     assert.equal(worthAsking(plan({ take: 50, send: 50, removeHere: paths(9), removeThere: paths(24) })), false);
     assert.equal(worthAsking(plan({ removeThere: paths(25) })), true);
     assert.equal(worthAsking(plan({ removeHere: paths(30) })), true);

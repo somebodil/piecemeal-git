@@ -160,3 +160,9 @@ export class VerifiedFs implements Fs {
 export function join(dir: string, name: string): string {
   return dir === "" ? name : `${dir}/${name}`;
 }
+
+/** The folder of a path, which is "" for a path at the top. */
+export function folderOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
+}

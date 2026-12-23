@@ -155,10 +155,10 @@ export function httpsAddress(given: string): string {
 /** True for a sync that a person should see before it does anything. */
 export function worthAsking(plan: Plan): boolean {
   // A vault with notes meets a repository with files for the first time, or holds files that give way to it
-  if (plan.first && ((plan.take > 0 && plan.send > 0) || plan.replace.length > 0)) {
+  if (plan.first && ((plan.take > 0 && plan.send > 0) || plan.replace.length + plan.drop.length > 0)) {
     return true;
   }
   // A good part of what was synced is about to go
   const many = (n: number): boolean => n >= 10 && n * 4 >= plan.tracked;
-  return many(plan.removeHere.length) || many(plan.removeThere.length);
+  return many(plan.removeHere.length + plan.drop.length) || many(plan.removeThere.length);
 }

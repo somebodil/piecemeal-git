@@ -25,6 +25,8 @@ export interface Settings {
   trimNotes: boolean;
   /** What this device changes, makes or removes is dropped, and the version of the repository put back */
   dropLocal: boolean;
+  /** The paths where it is dropped, as `droppedPaths` reads them. Empty for the whole vault. */
+  dropPaths: string;
   /** A sync starts by itself every so many minutes. 0 for never. */
   everyMinutes: number;
   /** A sync starts by itself when Obsidian has opened the vault */
@@ -42,6 +44,7 @@ export const DEFAULTS: Settings = {
   mergeText: true,
   trimNotes: true,
   dropLocal: false,
+  dropPaths: "",
   everyMinutes: 0,
   onStart: false,
 };

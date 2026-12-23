@@ -7,8 +7,6 @@ export interface HttpRequest {
 
 export interface HttpResponse {
   status: number;
-  /** Names in lower case */
-  headers: Record<string, string>;
   body: Uint8Array;
 }
 

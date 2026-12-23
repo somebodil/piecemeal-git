@@ -19,7 +19,7 @@ export interface Comparison {
   before: () => Promise<Uint8Array>;
   after: () => Promise<Uint8Array>;
   /** What can be done about the two, as buttons under the comparison. The dialog closes when one is done. */
-  actions?: { text: string; cta?: boolean; run: () => Promise<void> }[];
+  actions?: { text: string; run: () => Promise<void> }[];
   /**
    * Lets a person say for each change which of the two versions to keep
    * there, and saves the text that comes of it.
@@ -30,7 +30,8 @@ export interface Comparison {
     after: string;
     /** Which version every change starts with: 0 for the one before, 1 for the one after */
     start: 0 | 1;
-    save: (text: string) => Promise<void>;
+    /** False if it could not be saved now. The dialog stays then, with what was chosen. */
+    save: (text: string) => Promise<boolean>;
   };
 }
 
@@ -87,13 +88,10 @@ export class DiffModal extends Modal {
   /** The buttons for what can be done about the two versions. */
   private actions(row: HTMLElement): void {
     for (const action of this.comparison.actions ?? []) {
-      const button = new ButtonComponent(row).setButtonText(action.text).onClick(async () => {
+      new ButtonComponent(row).setButtonText(action.text).onClick(async () => {
         await action.run();
         this.close();
       });
-      if (action.cta === true) {
-        button.setCta();
-      }
     }
   }
 
@@ -236,8 +234,9 @@ export class DiffModal extends Modal {
         .setButtonText("Save what is chosen")
         .setCta()
         .onClick(async () => {
-          await choose.save(chosenText(diffed, choices));
-          this.close();
+          if (await choose.save(chosenText(diffed, choices))) {
+            this.close();
+          }
         });
     }
     more();

@@ -20,7 +20,7 @@ describe("githubLargeBlob", () => {
       seen.push(request.url);
       const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers["Range"] ?? "");
       assert.ok(range !== null);
-      return { status: 206, headers: {}, body: served.subarray(Number(range[1]), Number(range[2]) + 1) };
+      return { status: 206, body: served.subarray(Number(range[1]), Number(range[2]) + 1) };
     };
   const where = parseGitHub("https://github.com/someone/vault.git")!;
 
@@ -44,5 +44,14 @@ describe("githubLargeBlob", () => {
     assert.equal(ok, false);
     assert.equal(await new NodeFs(dir).stat("to/b.bin"), null);
     assert.equal(await new NodeFs(dir).stat("to/b.bin.piecemeal-part"), null);
+  });
+
+  it("fails where the host cannot answer now, and says no where it has no such file", async () => {
+    const file = { oid: "0".repeat(40), size: 10, commit: "c0ffee", path: "c.bin" };
+    const get = (status: number): Promise<boolean> =>
+      githubLargeBlob(() => Promise.resolve({ status, body: new Uint8Array(0) }), new NodeFs(dir), where, undefined, 16_000)(file, "to/c.bin");
+    await assert.rejects(get(503), /could not be read \(503\)/);
+    await assert.rejects(get(429), /could not be read \(429\)/);
+    assert.equal(await get(404), false);
   });
 });

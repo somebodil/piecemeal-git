@@ -1,4 +1,5 @@
 import { type App, PluginSettingTab, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { droppedPaths } from "../git/drop.ts";
 import { lsRefs, remoteOf } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
 import { obsidianHttp } from "../platform/obsidian.ts";
@@ -7,7 +8,7 @@ import { explain, httpsAddress } from "./words.ts";
 
 /** A row of the settings: what it is called, and which of the settings it holds. */
 type Row = { name: string; desc?: string } & (
-  | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device"; placeholder: string }
+  | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device" | "dropPaths"; placeholder: string; validate?: (value: string) => string | undefined }
   | { type: "secret"; key: "tokenSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
@@ -16,7 +17,7 @@ type Row = { name: string; desc?: string } & (
 );
 
 /** The rows in the order and under the headings in which they are shown. */
-const GROUPS: { heading?: string; rows: Row[] }[] = [
+const GROUPS: { heading: string; rows: Row[] }[] = [
   {
     heading: "Repository",
     rows: [
@@ -75,8 +76,23 @@ const GROUPS: { heading?: string; rows: Row[] }[] = [
       {
         type: "toggle",
         key: "dropLocal",
-        name: "Drop the changes of this device",
-        desc: "For a device that only reads. Nothing that this device changes, makes or removes is sent. Each sync puts the version of the repository back: a changed or removed file holds it again, and a file that the repository does not have goes. A file that another device changed as well takes the version of the repository, and the sync does not stop at it. What gives way goes where Obsidian puts files that you delete. Kept on this device only.",
+        name: "Drop changes of this device",
+        desc: "For a device that only reads, all of the vault or the paths below. Nothing that this device changes, makes or removes there is sent. Each sync puts the version of the repository back: a changed or removed file holds it again, and a file that the repository does not have goes. A file that another device changed as well takes the version of the repository, and the sync does not stop at it. What gives way goes where Obsidian puts files that you delete. Kept on this device only.",
+      },
+      {
+        type: "text",
+        key: "dropPaths",
+        name: "Drop changes of this device: path",
+        desc: "Where the changes are dropped, when that is turned on: these paths and all below them, from the top of the vault. Regular expressions, with commas between them, such as: Daily, Work/Reports, .*\\.png. Leave empty for the whole vault. The changes of this device anywhere else are synced as always.",
+        placeholder: ".*",
+        validate: (value) => {
+          try {
+            droppedPaths(value);
+            return undefined;
+          } catch (error) {
+            return (error as Error).message;
+          }
+        },
       },
     ],
   },
@@ -136,7 +152,7 @@ export class SettingsTab extends PluginSettingTab {
     const { name, desc } = row;
     switch (row.type) {
       case "text":
-        return { name, desc, control: { type: "text", key: row.key, placeholder: row.placeholder } };
+        return { name, desc, control: { type: "text", key: row.key, placeholder: row.placeholder, validate: row.validate } };
       case "secret":
         return { name, desc, control: { type: "secret", key: row.key } };
       case "number":
@@ -197,9 +213,7 @@ export class SettingsTab extends PluginSettingTab {
     const settings = this.plugin.config;
     containerEl.empty();
     for (const group of GROUPS) {
-      if (group.heading !== undefined) {
-        new Setting(containerEl).setName(group.heading).setHeading();
-      }
+      new Setting(containerEl).setName(group.heading).setHeading();
       for (const row of group.rows) {
         const setting = new Setting(containerEl).setName(row.name).setDesc(row.desc ?? "");
         const change = (value: unknown): Promise<void> => this.setControlValue(row.key, value);

@@ -37,7 +37,6 @@ export const MODE_FILE = "100644";
 export const MODE_EXECUTABLE = "100755";
 export const MODE_TREE = "40000";
 export const MODE_LINK = "120000";
-export const MODE_SUBMODULE = "160000";
 
 export interface TreeEntry {
   mode: string;
