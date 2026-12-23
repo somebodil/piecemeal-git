@@ -1,4 +1,5 @@
 import { type GitSettings } from "../git/config.ts";
+import { sshAddress } from "../git/own.ts";
 import { RemoteError } from "../git/protocol.ts";
 import { type Plan, type Progress, type SyncResult } from "../git/sync.ts";
 import { type Settings } from "./stored.ts";
@@ -155,40 +156,30 @@ export function httpsAddress(given: string): string {
 }
 
 /**
- * Turns what the settings of git say into settings of the plugin. What git
- * does not say, or says in a way that is of no use here, is not among them.
- * @returns the settings to change, and what to tell the person who asked for it
+ * The address of the repository that the settings of git name, as the plugin
+ * takes it: over HTTPS where that can be told, and without a password, which
+ * is not for the settings. "" where there is none that the plugin can reach.
  */
-export function fromGit(found: GitSettings, hasToken: boolean): { settings: Partial<Settings>; lines: string[] } {
-  const settings: Partial<Settings> = {};
-  const lines: string[] = [];
-  const address = httpsAddress(found.address ?? "");
+export function gitAddress(git: GitSettings | null): string {
+  const address = httpsAddress(git?.address ?? "");
   if (/^https?:\/\//.test(address)) {
-    // A password in it is not for the settings, which are not kept as a secret
-    settings.url = address.replace(/^(https?:\/\/[^/@:]*):[^/@]*@/, "$1@");
-    // The branch is one of the repository at that address
-    settings.branch = found.branch ?? "";
-  } else if (address === "") {
-    lines.push("Git knows no address for this vault. Give it yourself.");
-  } else {
-    lines.push(`Git reaches the repository at ${address}, which is no address over HTTPS. Give that one yourself.`);
+    return address.replace(/^(https?:\/\/[^/@:]*):[^/@]*@/, "$1@");
   }
-  if (found.authorName !== undefined) {
-    settings.authorName = found.authorName;
-  }
-  if (found.authorEmail !== undefined) {
-    settings.authorEmail = found.authorEmail;
-  }
-  const names = { url: "address", branch: "branch", authorName: "name", authorEmail: "email" };
-  const taken = Object.entries(names).flatMap(([key, name]) => {
-    const value = settings[key as keyof typeof names];
-    return value === undefined || value === "" ? [] : [`${name} ${value}`];
-  });
-  lines.unshift(taken.length > 0 ? `Taken from git: ${taken.join(", ")}.` : "Nothing was taken from git.");
-  if (settings.url !== undefined && !hasToken) {
-    lines.push("The token is still to be given.");
-  }
-  return { settings, lines };
+  return sshAddress(address) === null ? "" : address;
+}
+
+/** The settings that count: what a person gave, and what git says where nothing was given. */
+export function withGit(given: Settings, git: GitSettings | null): Settings {
+  const own = gitAddress(git);
+  const url = given.url || own;
+  return {
+    ...given,
+    url,
+    // The branch is one of the repository that git works with, and says nothing about another
+    branch: given.branch || (url === own ? (git?.branch ?? "") : ""),
+    authorName: given.authorName || (git?.authorName ?? ""),
+    authorEmail: given.authorEmail || (git?.authorEmail ?? ""),
+  };
 }
 
 /** True for a sync that a person should see before it does anything. */

@@ -8,6 +8,8 @@ export interface GitSettings {
   branch?: string;
   authorName?: string;
   authorEmail?: string;
+  /** What git runs in place of `ssh`, as a line for a shell */
+  sshCommand?: string;
 }
 
 /** The files of a computer, by paths from its root. `/` separates folders on Windows too. */
@@ -181,5 +183,6 @@ export async function gitSettings(dir: string, files: ComputerFiles): Promise<Gi
     branch: (follows ? last(`branch.${here}.merge`)?.replace(/^refs\/heads\//, "") : undefined) ?? here,
     authorName: last("user.name"),
     authorEmail: last("user.email"),
+    sshCommand: last("core.sshcommand"),
   };
 }

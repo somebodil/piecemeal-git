@@ -295,7 +295,7 @@ export class Report {
     const { last } = plugin;
     const state = el.createDiv({ cls: "piecemeal-git-state" });
     this.agoEl = null;
-    if (plugin.config.url === "") {
+    if (plugin.used.url === "") {
       state.setText("No repository yet. Give its address in the settings.");
     } else if (last === null) {
       state.setText("Not synced yet.");
@@ -313,7 +313,7 @@ export class Report {
     new ButtonComponent(top)
       .setButtonText(plugin.running ? "Syncing…" : "Sync now")
       .setCta()
-      .setDisabled(plugin.running || plugin.config.url === "")
+      .setDisabled(plugin.running || plugin.used.url === "")
       .onClick(() => {
         // The plugin draws every report anew when a sync starts and when it ends
         void plugin.sync();

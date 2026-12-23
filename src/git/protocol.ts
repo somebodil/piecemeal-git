@@ -120,6 +120,12 @@ export async function capabilities(http: Http, remote: Remote): Promise<Map<stri
   return out;
 }
 
+/** Asks the server whether it lets this device write to the repository. Fails if it does not. Nothing is changed. */
+export async function mayWrite(http: Http, remote: Remote): Promise<void> {
+  const response = await http({ url: `${base(remote)}/info/refs?service=git-receive-pack`, method: "GET", headers: headers(remote, {}) });
+  check(response, "push", remote);
+}
+
 /** How many objects one request asks the size of */
 const SIZES_PER_REQUEST = 2000;
 

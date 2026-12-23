@@ -60,12 +60,19 @@ describe("the settings of git", () => {
   });
 
   it("finds the address, the branch and who the commits are by", async () => {
-    assert.deepEqual(await read(), { address: undefined, branch: "main", authorName: undefined, authorEmail: undefined });
+    assert.deepEqual(await read(), { address: undefined, branch: "main", authorName: undefined, authorEmail: undefined, sshCommand: undefined });
     git(vault, "config", "--global", "user.name", "Of the person");
     git(vault, "config", "--global", "user.email", "person@example.com");
     git(vault, "config", "user.name", "Of the vault");
+    git(vault, "config", "core.sshCommand", "ssh -i ~/.ssh/vault");
     git(vault, "remote", "add", "origin", "git@github.com:you/vault.git");
-    assert.deepEqual(await read(), { address: "git@github.com:you/vault.git", branch: "main", authorName: "Of the vault", authorEmail: "person@example.com" });
+    assert.deepEqual(await read(), {
+      address: "git@github.com:you/vault.git",
+      branch: "main",
+      authorName: "Of the vault",
+      authorEmail: "person@example.com",
+      sshCommand: "ssh -i ~/.ssh/vault",
+    });
   });
 
   it("follows the branch that is checked out to its remote, and falls back as git does", async () => {
@@ -116,7 +123,7 @@ describe("the settings of git", () => {
     git(vault, "-c", "user.name=x", "-c", "user.email=x@example.com", "commit", "-q", "--allow-empty", "-m", "one");
     const tree = path.join(home, "tree");
     git(vault, "worktree", "add", "-q", "-b", "other", tree);
-    assert.deepEqual(await read(tree), { address: "https://host.example/vault.git", branch: "other", authorName: undefined, authorEmail: undefined });
+    assert.deepEqual(await read(tree), { address: "https://host.example/vault.git", branch: "other", authorName: undefined, authorEmail: undefined, sshCommand: undefined });
     mkdirSync(path.join(vault, "Notes"));
     assert.equal(await read(path.join(vault, "Notes")), null);
   });

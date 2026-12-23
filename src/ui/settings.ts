@@ -1,11 +1,10 @@
-import { type App, Notice, Platform, PluginSettingTab, requireApiVersion, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { type App, PluginSettingTab, requireApiVersion, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { droppedPaths } from "../git/drop.ts";
-import { lsRefs, remoteOf } from "../git/protocol.ts";
+import { sshAddress } from "../git/own.ts";
+import { lsRefs, mayWrite } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
-import { vaultGitSettings } from "../platform/computer.ts";
-import { obsidianHttp } from "../platform/obsidian.ts";
 import { type Settings } from "./stored.ts";
-import { explain, fromGit, httpsAddress } from "./words.ts";
+import { explain, gitAddress, httpsAddress, withGit } from "./words.ts";
 
 /** A row of the settings: what it is called, and which of the settings it holds. */
 type Row = { name: string; desc?: string } & (
@@ -14,7 +13,7 @@ type Row = { name: string; desc?: string } & (
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
   /** A row that holds none of the settings, and is drawn by the tab */
-  | { type: "drawn"; key: "check" | "git" }
+  | { type: "drawn"; key: "check" }
 );
 
 /** The rows in the order and under the headings in which they are shown. */
@@ -22,17 +21,6 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
   {
     heading: "Repository",
     rows: [
-      // A phone has no settings of git to read
-      ...(Platform.isDesktopApp
-        ? [
-            {
-              type: "drawn",
-              key: "git",
-              name: "Settings of git",
-              desc: "For a vault that git on this computer works with already. Takes the address, the branch, and the name and email of the commits from the settings of git, in the place of what is given here. The token is not among them.",
-            } as const,
-          ]
-        : []),
       {
         type: "text",
         key: "url",
@@ -47,7 +35,7 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
         desc: "A token that may read and write the contents of this one repository. It is kept in the secret storage of Obsidian, not in the vault.",
       },
       { type: "text", key: "branch", name: "Branch", desc: "Leave empty for the branch that the repository opens with. A branch that the repository does not have is made.", placeholder: "main" },
-      { type: "drawn", key: "check", name: "Connection", desc: "Asks the server for its branches, with the address and the token above. Nothing is changed." },
+      { type: "drawn", key: "check", name: "Connection", desc: "Asks the server for its branches, with the address above, and the token or what git on this computer has in its place. Nothing is changed." },
     ],
   },
   {
@@ -122,47 +110,59 @@ const ROWS = GROUPS.flatMap((group) => group.rows);
 
 export class SettingsTab extends PluginSettingTab {
   private readonly plugin: PiecemealGitPlugin;
+  /** True if git was asked since the settings were opened */
+  private asked = false;
+  /** True if git on this computer may write to its repository, as it said when it was asked last */
+  private gitMayWrite = false;
+  /** What was known of git when the rows were made */
+  private drawnWith = "";
 
   constructor(app: App, plugin: PiecemealGitPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
-  /** Draws a row that holds none of the settings. */
-  private draw(row: Row & { type: "drawn" }, setting: Setting): void {
-    setting.setName(row.name);
-    setting.setDesc(row.desc ?? "");
-    if (row.key === "check") {
-      this.drawCheck(setting);
-    } else {
-      setting.addButton((button) =>
-        button.setButtonText("Read").onClick(async () => {
-          button.setDisabled(true);
-          await this.readGit();
-          button.setDisabled(false);
-        }),
-      );
+  /**
+   * Finds out, once each time the settings are opened, what git on this
+   * computer says and whether it may write to the repository. The rows are
+   * drawn anew where that changes what they say.
+   */
+  private async askGit(): Promise<void> {
+    if (this.asked) {
+      return;
+    }
+    this.asked = true;
+    const { plugin } = this;
+    await plugin.readGit();
+    // Asked with a token and another address given too, which a person may take away again
+    const way = plugin.gitWay();
+    try {
+      if (way !== null) {
+        await mayWrite(way.http, way.remote);
+      }
+      this.gitMayWrite = way !== null;
+    } catch (error) {
+      this.gitMayWrite = false;
+      console.debug("piecemeal-git: git on this computer may not write to the repository", error);
+    }
+    // Closed in the meantime: they are drawn anew when they are opened
+    if (this.asked && this.drawnWith !== this.known()) {
+      this.redraw();
     }
   }
 
-  /** Takes what the settings of git say about the vault, and says in a notice what that was. */
-  private async readGit(): Promise<void> {
-    const { plugin } = this;
-    try {
-      const found = await vaultGitSettings(this.app);
-      if (found === null) {
-        new Notice("This vault is not the top folder of a git repository.");
-        return;
-      }
-      const { settings, lines } = fromGit(found, plugin.config.tokenSecret !== "");
-      Object.assign(plugin.config, settings);
-      plugin.saveSettings();
-      new Notice(lines.join("\n"), 10_000);
-    } catch (error) {
-      new Notice(`The settings of git could not be read: ${explain(error)}`);
-      return;
-    }
-    // The rows show what they were drawn with
+  /** What the rows are made from, apart from the settings */
+  private known(): string {
+    return JSON.stringify([this.plugin.git, this.gitMayWrite]);
+  }
+
+  override hide(): void {
+    super.hide();
+    this.asked = false;
+  }
+
+  /** Draws all rows anew: they show what they were drawn with. */
+  private redraw(): void {
     if (requireApiVersion("1.13.0")) {
       this.update();
     } else {
@@ -170,21 +170,41 @@ export class SettingsTab extends PluginSettingTab {
     }
   }
 
-  /** The button that checks the address and the token. */
-  private drawCheck(setting: Setting): void {
+  /** True while no token is needed: git on this computer may write to the repository, and it is the one that is synced with. */
+  private withoutToken(): boolean {
+    const { config, used, git } = this.plugin;
+    return this.gitMayWrite && config.tokenSecret === "" && used.url === gitAddress(git);
+  }
+
+  /** What is said under a row, with where its value comes from if that is git. */
+  private descOf(row: Row): string | undefined {
+    const { config, used, git } = this.plugin;
+    if (row.type === "secret" && this.gitMayWrite) {
+      const way = sshAddress(git?.address ?? "") !== null ? "with its key for SSH" : "with the login that it keeps";
+      return `Not needed. Git on this computer reaches its repository ${way}, and so does this plugin. A token is for another address.`;
+    }
+    if (row.type === "text" && config[row.key] === "" && used[row.key] !== "") {
+      return `${row.desc ?? ""} This is what git on this computer says.`.trim();
+    }
+    return row.desc;
+  }
+
+  /** Draws the row that checks the address and what opens it. */
+  private drawCheck(row: Row, setting: Setting): void {
     const { plugin } = this;
+    setting.setName(row.name);
+    setting.setDesc(row.desc ?? "");
     setting.addButton((button) =>
       button.setButtonText("Check").onClick(async () => {
-        const { url, tokenSecret } = plugin.config;
-        if (url === "") {
+        if (plugin.used.url === "") {
           setting.setDesc("Give the address of the repository first.");
           return;
         }
         button.setDisabled(true);
         setting.setDesc("Asking the server…");
         try {
-          const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
-          const refs = await lsRefs(obsidianHttp, remoteOf(url, token));
+          const { http, remote } = plugin.connection();
+          const refs = await lsRefs(http, remote);
           const names = [...refs.heads.keys()].map((name) => name.slice("refs/heads/".length));
           const opens = refs.head?.slice("refs/heads/".length);
           setting.setDesc(
@@ -201,12 +221,13 @@ export class SettingsTab extends PluginSettingTab {
   }
 
   private definition(row: Row): SettingDefinition {
-    const { name, desc } = row;
+    const { name } = row;
+    const desc = this.descOf(row);
     switch (row.type) {
       case "text":
         return { name, desc, control: { type: "text", key: row.key, placeholder: row.placeholder, validate: row.validate } };
       case "secret":
-        return { name, desc, control: { type: "secret", key: row.key } };
+        return { name, desc, control: { type: "secret", key: row.key, disabled: () => this.withoutToken() } };
       case "number":
         return { name, desc, control: { type: "number", key: row.key, min: row.min } };
       case "toggle":
@@ -216,7 +237,9 @@ export class SettingsTab extends PluginSettingTab {
           name,
           desc,
           render: (setting) => {
-            this.draw(row, setting);
+            this.drawCheck(row, setting);
+            // Drawn when the settings are looked at, and not for their search
+            void this.askGit();
           },
         };
     }
@@ -227,11 +250,12 @@ export class SettingsTab extends PluginSettingTab {
    * way are found by the search of the settings.
    */
   override getSettingDefinitions(): SettingDefinitionItem[] {
+    this.drawnWith = this.known();
     return GROUPS.map((group) => ({ type: "group", heading: group.heading, items: group.rows.map((row) => this.definition(row)) }));
   }
 
   override getControlValue(key: string): unknown {
-    return this.plugin.config[key as keyof Settings];
+    return this.plugin.used[key as keyof Settings];
   }
 
   override async setControlValue(key: string, value: unknown): Promise<void> {
@@ -253,7 +277,15 @@ export class SettingsTab extends PluginSettingTab {
     } else {
       settings[row.key] = typeof value === "string" ? value.trim() : "";
     }
+    if (row.type === "text" && settings[row.key] === withGit({ ...settings, [row.key]: "" }, this.plugin.git)[row.key]) {
+      // What git says anyway is not kept, so that it follows when git says something else
+      settings[row.key] = "";
+    }
     this.plugin.saveSettings();
+    if (requireApiVersion("1.13.0")) {
+      // Whether a token is needed depends on the address and the token
+      this.refreshDomState();
+    }
     if (row.key === "everyMinutes") {
       this.plugin.schedule();
     }
@@ -262,19 +294,20 @@ export class SettingsTab extends PluginSettingTab {
   /** The same rows for Obsidian before 1.13, which has to be given each of them. */
   override display(): void {
     const { containerEl } = this;
-    const settings = this.plugin.config;
+    const settings = this.plugin.used;
     containerEl.empty();
+    this.drawnWith = this.known();
     for (const group of GROUPS) {
       new Setting(containerEl).setName(group.heading).setHeading();
       for (const row of group.rows) {
-        const setting = new Setting(containerEl).setName(row.name).setDesc(row.desc ?? "");
+        const setting = new Setting(containerEl).setName(row.name).setDesc(this.descOf(row) ?? "");
         const change = (value: unknown): Promise<void> => this.setControlValue(row.key, value);
         switch (row.type) {
           case "text":
             setting.addText((input) => input.setPlaceholder(row.placeholder).setValue(settings[row.key]).onChange(change));
             break;
           case "secret":
-            setting.addComponent((el) => new SecretComponent(this.app, el).setValue(settings[row.key]).onChange(change));
+            setting.addComponent((el) => new SecretComponent(this.app, el).setValue(settings[row.key]).setDisabled(this.withoutToken()).onChange(change));
             break;
           case "number":
             setting.addText((input) => input.setValue(String(settings[row.key])).onChange((value) => change(Number(value))));
@@ -283,10 +316,11 @@ export class SettingsTab extends PluginSettingTab {
             setting.addToggle((toggle) => toggle.setValue(settings[row.key]).onChange(change));
             break;
           case "drawn":
-            this.draw(row, setting);
+            this.drawCheck(row, setting);
             break;
         }
       }
     }
+    void this.askGit();
   }
 }

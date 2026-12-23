@@ -2,7 +2,7 @@
 
 An [Obsidian](https://obsidian.md) plugin that syncs a vault with a git repository, built to work on a phone.
 
-It speaks the git protocol itself and needs no git program. What sets it apart is that it never holds more than a few megabytes at a time:
+It speaks the git protocol itself and needs no git program, on a phone or on a computer. What sets it apart is that it never holds more than a few megabytes at a time:
 
 - It first asks for the commits and the folders only, and then for the contents of the files in small batches.
 - It keeps no second copy of the files. The vault is the copy.
@@ -10,7 +10,7 @@ It speaks the git protocol itself and needs no git program. What sets it apart i
 
 ## Installing
 
-In Obsidian, open the settings, go to "Community plugins", look for "piecemeal-git", install it and turn it on. Then give it the address of a repository and a token, as told under "Trying it" below.
+In Obsidian, open the settings, go to "Community plugins", look for "piecemeal-git", install it and turn it on. Then give it the address of a repository and a token, as told under "Trying it" below. On a computer where git works with the vault already, there is nothing to give: see there too.
 
 Try it on a copy of a vault first. It has run on an emulated phone, and on a device that a person holds in a hand only once: the first sync of a tablet.
 
@@ -23,7 +23,8 @@ Try it on a copy of a vault first. It has run on an emulated phone, and on a dev
 - The settings, and how the last sync went, are kept on the device, in the storage that Obsidian gives a vault there. None of it is in a file of the vault. So nothing that syncs the vault takes the settings of one device to another, and no write that goes wrong loses them. They are gone when the data of the app is cleared or Obsidian is installed anew, as the token is: then the address and the token are given again. The app writes this storage a moment after a change, so a setting that was changed in the second before the app is stopped by force is as it was before.
 - Up to 0.1.4 they were in the file `data.json` of the plugin, which a sync wrote every time. From 0.1.5 to 0.5.0 a device took its settings from that file once. Since 0.6.0 the file is not read: a device that goes from 0.1.4 or before to 0.6.0 or later at once is given the address and the token again.
 - It counts nothing and reports nothing to anyone.
-- On a computer it reads files outside of the vault in one case: when you press "Read" at "Settings of git". Those are the settings of git in your home folder, the files that they name, and, where the vault is a worktree or a submodule, those of the repository that it is of. It only reads them, and what it finds is put into the settings of the plugin and sent nowhere by that.
+- On a computer it reads files outside of the vault: the settings of git in your home folder, the files that they name, and, where the vault is a worktree or a submodule, those of the repository that it is of. It does so when Obsidian opens the vault, when you open the settings of the plugin, and at each sync. It only reads them.
+- On a computer, and only where no token is given and the repository is the one that git works with, it runs programs: `ssh`, or what `core.sshCommand` names, for an address for SSH, and `git credential fill` for one over HTTPS, which tells the login that git keeps. The login goes to the server of the repository and is written nowhere. When you open the settings, the server is asked in this way whether you may write to the repository.
 
 ## State
 
@@ -49,7 +50,7 @@ What has been checked, and how:
 - On a Mac, from a terminal, through a file system that keeps names as an iPhone does: a vault of some hundred files, many of them with Korean names, came from the git server that comes with git. Every file had the id that git gives it, and a second sync sent nothing. Then both sides changed, added, removed and renamed files, and both changed one. A clone made by git had the same files, `git fsck` had nothing to say, and no name had reached the repository with its letters apart. How an iPhone keeps names was found by asking the file functions of Apple on the Mac, not on an iPhone.
 - Inside the desktop app of Obsidian 1.15.1 on a Mac, and inside its mobile app on an emulated Android tablet, with a plugin that keeps its settings in mind and writes them back whenever a folder goes or gets another name (Iconize): a computer moved a folder and changed the settings of that plugin to match, in one commit. Before, the sync removed the old folder first, the plugin wrote what it had read when it started over its settings, and the settings that came were left for the next sync. A folder that went on the device afterwards sent the old settings to the repository, and a copy of them followed. Now the plugin was off while the sync wrote, and came on again with what came: the settings were those of the repository, the plugin had them in mind and showed what they say, and the next sync sent nothing. A folder that went on the device afterwards took its own line out of the settings, and nothing else. No notice told to open Obsidian again. The two apps did the same, before and now.
 - That run showed that the desktop app of Obsidian 1.13.7 and 1.15.1 removes no folder, not even an empty one, unless it is told to take what is in it too: a sync that removed the last file of a folder failed there. The folder is looked into first, as before, and then removed so.
-- Inside the desktop app of Obsidian 1.15.1 on a Mac, "Read" took the address, the branch, the name and the email of a vault with a repository of git in it, and the rows of the settings showed them at once. In a vault without one it said so and changed nothing.
+- Inside the desktop app of Obsidian 1.15.1 on a Mac, a vault whose git has an address for SSH at GitHub had its address, branch, name and email in the settings with nothing given, the button for the token was turned off, and "Check" found the branches, with the key of that Mac. With a stand-in for `ssh` that reaches a repository on the same machine, it synced both ways without a token. From a terminal, a sync took a repository of GitHub over SSH, with the same files as a clone made by git.
 
 ## How it syncs
 
@@ -133,15 +134,15 @@ For a phone to sync with a repository on your computer, with no host and no toke
 
 In Obsidian: build, then copy `main.js`, `manifest.json` and `styles.css` to `.obsidian/plugins/piecemeal-git/` of a vault, turn the plugin on, and give it the address of the repository and a token. The token needs to read and write the contents of that one repository. "Check" in the settings asks the server for its branches and changes nothing, so you see that the address and the token are right. Then run the command "Sync with the repository", or press the icon of the ribbon.
 
-On a computer whose git works with the vault already, "Read" at "Settings of git" fills in the address, the branch, and the name and email of the commits. They come from the files in which git keeps its settings, so no git program is needed:
+On a computer whose git works with the vault already, all of this is there without you: the address, the branch, and the name and email of the commits are what git says, and follow it when it says something else. What you give in the settings goes before it, and what you empty there is as git says again.
 
-- The remote and the branch are those that the branch checked out here follows. If it follows none, the remote is the only one there is, or "origin".
-- An address for SSH is taken for the one over HTTPS at the same host. A password in an address is left out.
-- Files that the settings name with `include` are read, and with `includeIf` where the condition is on the place of the repository (`gitdir`). Other conditions, the settings of the whole computer, and those of a single worktree (`config.worktree`) are not looked at.
-- It is read when you press the button, and not again by itself. What git does not say stays as it is in the plugin.
-- The token is not taken: git keeps it with a program of its own, or has none, as with SSH.
+- The remote and the branch are those that the branch checked out here follows. If it follows none, the remote is the only one there is, or "origin". So a sync goes to the branch that is checked out.
+- No token is needed where git can do without one. The plugin reaches the repository as git does: with your key for SSH, or with the login that git keeps for HTTPS. When you open the settings, the server is asked whether that lets you write. If it does, the button for the token is turned off. A token that is given is used in place of it.
+- Nobody is asked for a password while a sync runs. A key with a password has to be in the agent of ssh, and the server has to be one that ssh knows.
+- Files that the settings of git name with `include` are read, and with `includeIf` where the condition is on the place of the repository (`gitdir`). Other conditions, the settings of the whole computer, and those of a single worktree (`config.worktree`) are not looked at. Nor is a `pushurl`: the address to fetch from is used for both.
+- Without a token GitHub is not asked for the sizes of the files, nor for a large file in pieces. A file above the limit comes whole.
 
-The vault has to be the top folder of the repository. The plugin changes nothing in `.git`, so git does not know of the syncs of the plugin until you fetch.
+The vault has to be the top folder of the repository. The plugin changes nothing in `.git`. So after a sync of the plugin, git takes what came for changes of yours until its branch is brought up to the remote: `git fetch`, then `git reset origin/main`, which leaves the files as they are.
 
 The token goes to the server as git sends it, as a password. GitHub and GitLab take it under any name. A host that wants the name of your account with it gets the name from the address: `https://name@host/you/vault.git`.
 
@@ -184,7 +185,7 @@ Try it on a copy of a vault first.
 - What came in 0.6.0 ran in the tests and the type check only, not inside Obsidian: the comparison of what the last sync did in a file, the panel as the one place where the plugin shows what it did, and a phone closing the sidebar for a file that is opened from the panel.
 - How long a sync takes was measured with a git server on the same machine. With a host that takes its time for each request, where the look at the vault goes on while the host answers, it was not. The bar at the bottom of the desktop app was not seen at all.
 - All that the plugin says is in English.
-- "Settings of git" came in 0.11.0. It has not run inside Obsidian on Windows or Linux, nor in a version of Obsidian before 1.13, which draws the settings in another way.
+- That a computer goes by the settings of git came in 0.11.0, and that it needs no token in 0.12.0. Neither has run inside Obsidian on Windows or Linux, nor in a version of Obsidian before 1.13, which draws the settings in another way. Nothing was sent to GitHub over SSH yet, only taken from it. The login that git keeps for HTTPS ran in the tests only.
 - What changed in the repository and was not taken yet is not shown before a sync, and neither is what a file held at an earlier sync than the last one. The device asks for the newest commit only.
 - What came after the runs inside Obsidian on a computer and with a private repository on GitHub has not run there: texts that are put together, links, branches, the look at every write. It ran in the tests and on the emulated phone.
 - That a sync stops at a file that both sides changed, and what the panel offers for it, came in 0.8.0. It ran in the tests and the type check only, not inside Obsidian.
@@ -213,7 +214,7 @@ npm run build   # type check, then the main.js of a release
 A release is made by a tag with the version of `manifest.json` as its name. GitHub then checks and builds the plugin, attests that `main.js`, `manifest.json` and `styles.css` were built there from this source, and puts them into the release. The directory of Obsidian finds a new release by itself in time, and at once when "Check for new releases" is pressed on the page of the plugin at community.obsidian.md. It then reviews the release.
 
 - `src/git` holds the git protocol, the objects, and the sync. It knows nothing about Obsidian, so its tests run with plain Node.js against a git server on the same machine.
-- `src/platform` holds how the plugin reads and writes files, talks to a server, turns other plugins off and on, and finds the settings of git on a computer, inside Obsidian.
+- `src/platform` holds how the plugin reads and writes files, talks to a server, turns other plugins off and on inside Obsidian, and how it reads the settings of git and runs programs on a computer.
 - `tests` holds what runs on Node.js only and is no part of the plugin: files and HTTP for the tests, the git server that they talk to and that makes commits with a time that a test names, the script that syncs from a terminal, and file systems that play a phone: one that does not tell capital letters from small ones, one that takes the letters of a name apart, and one that loses a write now and then.
 - `src/main.ts` is the plugin: the commands, the icon, and what it tells you while a sync runs and after it.
 - `src/ui` holds the settings and how they are kept, the dialogs, the panel of the sidebar, the comparison of a file, and the words that the plugin says. `styles.css` is how they look.

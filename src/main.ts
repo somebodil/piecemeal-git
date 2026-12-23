@@ -1,10 +1,13 @@
 import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TFile, type WorkspaceLeaf } from "obsidian";
+import { type GitSettings } from "./git/config.ts";
 import { droppedPaths } from "./git/drop.ts";
 import { VerifiedFs } from "./git/fs.ts";
 import { githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
+import { type Http } from "./git/http.ts";
 import { objectId } from "./git/objects.ts";
+import { ownHttp } from "./git/own.ts";
 import { parsePack } from "./git/pack.ts";
-import { fetchPack, remoteOf } from "./git/protocol.ts";
+import { fetchPack, type Remote, remoteOf } from "./git/protocol.ts";
 import {
   CancelledError,
   type Choice,
@@ -20,6 +23,7 @@ import {
   type SyncResult,
   type Version,
 } from "./git/sync.ts";
+import { type Computer, computerOf } from "./platform/computer.ts";
 import { ObsidianFs, obsidianHttp } from "./platform/obsidian.ts";
 import { PluginPause } from "./platform/plugins.ts";
 import { AskModal } from "./ui/ask.ts";
@@ -28,7 +32,7 @@ import { DiffModal } from "./ui/diff.ts";
 import { conflictCopies, isCopy, type Report, SyncView, VIEW_TYPE } from "./ui/report.ts";
 import { SettingsTab } from "./ui/settings.ts";
 import { DEFAULTS, type DeviceState, type Last, readStored, type Settings, SETTINGS_KEY, STATE_KEY } from "./ui/stored.ts";
-import { ago, concerns, explain, files, headline, list, notes, progressText, restart, worthAsking } from "./ui/words.ts";
+import { ago, concerns, explain, files, gitAddress, headline, list, notes, progressText, restart, withGit, worthAsking } from "./ui/words.ts";
 
 const MB = 1024 * 1024;
 /** Where the plugin keeps the commits, the folders and what it last agreed on */
@@ -39,7 +43,11 @@ const BATCH_BYTES = 4 * MB;
 const KEPT_CONTENTS = 8;
 
 export default class PiecemealGitPlugin extends Plugin {
+  /** What a person gave in the settings of this device */
   config: Settings = { ...DEFAULTS };
+  /** What git on this computer says about the vault. Null where there is no such thing, as on a phone. */
+  git: GitSettings | null = null;
+  private computer: Computer | null = null;
   /** How the last sync went, or null if there has been none */
   last: Last | null = null;
   /** What the last sync did, file by file. Known until Obsidian closes. */
@@ -88,6 +96,7 @@ export default class PiecemealGitPlugin extends Plugin {
     this.config = stored.config;
     this.last = stored.state.last;
     this.panelPlaced = stored.state.panelPlaced;
+    this.computer = computerOf(this.app);
     this.addSettingTab(new SettingsTab(this.app, this));
     this.schedule();
     this.registerView(VIEW_TYPE, (leaf) => new SyncView(leaf, this));
@@ -129,7 +138,7 @@ export default class PiecemealGitPlugin extends Plugin {
         }),
       );
       this.refresh();
-      void this.loadConflicts();
+      void this.begin();
       void this.placePanel();
       // A tab that Obsidian kept for the panel may show after this. Then there is one too many.
       this.registerEvent(
@@ -137,9 +146,6 @@ export default class PiecemealGitPlugin extends Plugin {
           this.onePanel();
         }),
       );
-      if (this.config.onStart) {
-        void this.sync(true);
-      }
     });
     this.addCommand({
       id: "sync",
@@ -167,6 +173,52 @@ export default class PiecemealGitPlugin extends Plugin {
     });
     this.registerInterval(window.setInterval(() => this.refresh(), 30_000));
     this.refresh();
+  }
+
+  /** What waits for the settings of git: without them it may not be known which repository the vault is synced with. */
+  private async begin(): Promise<void> {
+    await this.readGit();
+    await this.loadConflicts();
+    if (this.config.onStart) {
+      await this.sync(true);
+    }
+  }
+
+  /** Reads anew what git on this computer says about the vault. */
+  async readGit(): Promise<void> {
+    try {
+      this.git = (await this.computer?.gitSettings()) ?? null;
+    } catch (error) {
+      // What was read before holds on
+      console.error("piecemeal-git: the settings of git could not be read", error);
+    }
+  }
+
+  /** The settings that count: what a person gave, and what git says where nothing was given. */
+  get used(): Settings {
+    return withGit(this.config, this.git);
+  }
+
+  /** How git on this computer reaches the repository that its settings name. Null where there is no such repository. */
+  gitWay(): { remote: Remote; http: Http } | null {
+    const { git, computer } = this;
+    const url = gitAddress(git);
+    if (git?.address === undefined || computer === null || url === "") {
+      return null;
+    }
+    return { remote: remoteOf(url), http: ownHttp({ ...git, address: git.address }, obsidianHttp, computer.run) };
+  }
+
+  /**
+   * How the repository is reached: with the token, or without one as git on
+   * this computer reaches it, where the repository is the one of git.
+   */
+  connection(): { remote: Remote; http: Http; token?: string; asGit: boolean } {
+    const { url, tokenSecret } = this.used;
+    const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
+    // A token is for HTTPS, and is of no use for an address that only ssh knows
+    const way = url !== gitAddress(this.git) || (token !== undefined && /^https?:/.test(url)) ? null : this.gitWay();
+    return way === null ? { remote: remoteOf(url, token), http: obsidianHttp, token, asGit: false } : { ...way, asGit: true };
   }
 
   /** Keeps the settings, after one of them changed. */
@@ -290,7 +342,7 @@ export default class PiecemealGitPlugin extends Plugin {
     let words = "Not synced yet";
     if (this.running) {
       words = this.progress === null ? "Syncing…" : progressText(this.progress);
-    } else if (this.config.url === "") {
+    } else if (this.used.url === "") {
       words = "No repository yet";
     } else if (this.conflicts.length > 0) {
       icon = "alert-circle";
@@ -378,8 +430,8 @@ export default class PiecemealGitPlugin extends Plugin {
    * the repository are, who the commits are by, and what is left out.
    */
   private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { url, branch, tokenSecret, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.config;
-    const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
+    const { branch, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.used;
+    const { remote, http, token, asGit } = this.connection();
     const fs = new VerifiedFs(
       new ObsidianFs(
         this.app.vault.adapter,
@@ -399,8 +451,8 @@ export default class PiecemealGitPlugin extends Plugin {
         },
       ),
     );
-    const remote = remoteOf(url, token);
-    const github = parseGitHub(remote.url);
+    // What GitHub offers beside git wants a token
+    const github = asGit ? null : parseGitHub(remote.url);
     const { configDir } = this.app.vault;
     // What stays on the device: the settings of this plugin, the trash of Obsidian, and the files in
     // which Obsidian keeps what is open on this device, which change whenever a note is opened
@@ -410,7 +462,7 @@ export default class PiecemealGitPlugin extends Plugin {
       fs,
       options: {
         fs,
-        http: obsidianHttp,
+        http,
         remote,
         branch: branch === "" ? undefined : branch,
         storeDir: STORE_DIR,
@@ -439,7 +491,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * looked at, and looks again by itself when it ends.
    */
   async look(): Promise<void> {
-    if (this.running || this.looking || this.config.url === "") {
+    if (this.running || this.looking || this.used.url === "") {
       return;
     }
     this.looking = true;
@@ -780,7 +832,7 @@ export default class PiecemealGitPlugin extends Plugin {
 
   /** Reads which files the sync waits for, and shows it. Only the vault is asked. */
   async loadConflicts(): Promise<void> {
-    if (this.config.url === "") {
+    if (this.used.url === "") {
       this.conflicts = [];
     } else {
       try {
@@ -945,7 +997,7 @@ export default class PiecemealGitPlugin extends Plugin {
       }
       return null;
     }
-    if (this.config.url === "") {
+    if (this.used.url === "") {
       if (!unasked) {
         new Notice("Give the address of the repository first.");
         this.openSettings();
@@ -963,6 +1015,7 @@ export default class PiecemealGitPlugin extends Plugin {
     let shownAt = 0;
     const pause = this.pause();
     try {
+      await this.readGit();
       const { fs, options } = this.common();
       const { dropLocal, dropPaths } = this.config;
       const { configDir } = this.app.vault;
