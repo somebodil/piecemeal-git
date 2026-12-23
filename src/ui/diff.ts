@@ -36,7 +36,7 @@ export interface Comparison {
 }
 
 /** A file larger than this, as it was or as it is, is not compared */
-export const DIFF_MAX_BYTES = 5 * 1024 * 1024;
+const DIFF_MAX_BYTES = 5 * 1024 * 1024;
 /** How many rows are drawn at a time. The next ones are drawn when the end of these comes near. */
 const ROWS_AT_A_TIME = 200;
 /** How many lines a fold shows when it is opened. A longer one keeps the rest folded. */

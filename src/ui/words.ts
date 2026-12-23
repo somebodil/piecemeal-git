@@ -1,5 +1,7 @@
+import { type GitSettings } from "../git/config.ts";
 import { RemoteError } from "../git/protocol.ts";
 import { type Plan, type Progress, type SyncResult } from "../git/sync.ts";
+import { type Settings } from "./stored.ts";
 
 /** The first few of some paths, and how many more there are. */
 export function list(paths: string[], most = 5): string {
@@ -55,7 +57,7 @@ export function headline(result: SyncResult): string {
 }
 
 /** What to say of the files that the sync waits for a person to settle. */
-export function waitingFor(paths: string[]): string {
+function waitingFor(paths: string[]): string {
   return `Changed on both sides, and not put together: ${list(paths)}. Nothing is synced until you choose in the panel what each of them is to hold.`;
 }
 
@@ -147,9 +149,46 @@ export function explain(error: unknown): string {
 /** An address as a person may paste it, turned into the one that git clones over HTTPS. */
 export function httpsAddress(given: string): string {
   const text = given.trim();
-  // git@github.com:you/vault.git and ssh://git@github.com/you/vault.git
-  const short = /^(?:ssh:\/\/)?git@([^:/]+)[:/](.+)$/.exec(text);
-  return short === null ? text : `https://${short[1]}/${short[2]}`;
+  // git@github.com:you/vault.git and ssh://git@github.com:22/you/vault.git, whose port is not the one of HTTPS
+  const short = /^(?:ssh:\/\/git@([^:/]+)(?::\d+)?\/|git@([^:/]+)[:/])(.+)$/.exec(text);
+  return short === null ? text : `https://${short[1] ?? short[2]}/${short[3]}`;
+}
+
+/**
+ * Turns what the settings of git say into settings of the plugin. What git
+ * does not say, or says in a way that is of no use here, is not among them.
+ * @returns the settings to change, and what to tell the person who asked for it
+ */
+export function fromGit(found: GitSettings, hasToken: boolean): { settings: Partial<Settings>; lines: string[] } {
+  const settings: Partial<Settings> = {};
+  const lines: string[] = [];
+  const address = httpsAddress(found.address ?? "");
+  if (/^https?:\/\//.test(address)) {
+    // A password in it is not for the settings, which are not kept as a secret
+    settings.url = address.replace(/^(https?:\/\/[^/@:]*):[^/@]*@/, "$1@");
+    // The branch is one of the repository at that address
+    settings.branch = found.branch ?? "";
+  } else if (address === "") {
+    lines.push("Git knows no address for this vault. Give it yourself.");
+  } else {
+    lines.push(`Git reaches the repository at ${address}, which is no address over HTTPS. Give that one yourself.`);
+  }
+  if (found.authorName !== undefined) {
+    settings.authorName = found.authorName;
+  }
+  if (found.authorEmail !== undefined) {
+    settings.authorEmail = found.authorEmail;
+  }
+  const names = { url: "address", branch: "branch", authorName: "name", authorEmail: "email" };
+  const taken = Object.entries(names).flatMap(([key, name]) => {
+    const value = settings[key as keyof typeof names];
+    return value === undefined || value === "" ? [] : [`${name} ${value}`];
+  });
+  lines.unshift(taken.length > 0 ? `Taken from git: ${taken.join(", ")}.` : "Nothing was taken from git.");
+  if (settings.url !== undefined && !hasToken) {
+    lines.push("The token is still to be given.");
+  }
+  return { settings, lines };
 }
 
 /** True for a sync that a person should see before it does anything. */

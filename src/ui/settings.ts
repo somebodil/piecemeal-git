@@ -1,10 +1,11 @@
-import { type App, PluginSettingTab, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { type App, Notice, Platform, PluginSettingTab, requireApiVersion, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { droppedPaths } from "../git/drop.ts";
 import { lsRefs, remoteOf } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
+import { vaultGitSettings } from "../platform/computer.ts";
 import { obsidianHttp } from "../platform/obsidian.ts";
 import { type Settings } from "./stored.ts";
-import { explain, httpsAddress } from "./words.ts";
+import { explain, fromGit, httpsAddress } from "./words.ts";
 
 /** A row of the settings: what it is called, and which of the settings it holds. */
 type Row = { name: string; desc?: string } & (
@@ -13,7 +14,7 @@ type Row = { name: string; desc?: string } & (
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
   /** A row that holds none of the settings, and is drawn by the tab */
-  | { type: "drawn"; key: "check" }
+  | { type: "drawn"; key: "check" | "git" }
 );
 
 /** The rows in the order and under the headings in which they are shown. */
@@ -21,6 +22,17 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
   {
     heading: "Repository",
     rows: [
+      // A phone has no settings of git to read
+      ...(Platform.isDesktopApp
+        ? [
+            {
+              type: "drawn",
+              key: "git",
+              name: "Settings of git",
+              desc: "For a vault that git on this computer works with already. Takes the address, the branch, and the name and email of the commits from the settings of git, in the place of what is given here. The token is not among them.",
+            } as const,
+          ]
+        : []),
       {
         type: "text",
         key: "url",
@@ -116,11 +128,51 @@ export class SettingsTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  /** Draws the row that holds none of the settings: the one that checks the address and the token. */
+  /** Draws a row that holds none of the settings. */
   private draw(row: Row & { type: "drawn" }, setting: Setting): void {
-    const { plugin } = this;
     setting.setName(row.name);
     setting.setDesc(row.desc ?? "");
+    if (row.key === "check") {
+      this.drawCheck(setting);
+    } else {
+      setting.addButton((button) =>
+        button.setButtonText("Read").onClick(async () => {
+          button.setDisabled(true);
+          await this.readGit();
+          button.setDisabled(false);
+        }),
+      );
+    }
+  }
+
+  /** Takes what the settings of git say about the vault, and says in a notice what that was. */
+  private async readGit(): Promise<void> {
+    const { plugin } = this;
+    try {
+      const found = await vaultGitSettings(this.app);
+      if (found === null) {
+        new Notice("This vault is not the top folder of a git repository.");
+        return;
+      }
+      const { settings, lines } = fromGit(found, plugin.config.tokenSecret !== "");
+      Object.assign(plugin.config, settings);
+      plugin.saveSettings();
+      new Notice(lines.join("\n"), 10_000);
+    } catch (error) {
+      new Notice(`The settings of git could not be read: ${explain(error)}`);
+      return;
+    }
+    // The rows show what they were drawn with
+    if (requireApiVersion("1.13.0")) {
+      this.update();
+    } else {
+      this.display();
+    }
+  }
+
+  /** The button that checks the address and the token. */
+  private drawCheck(setting: Setting): void {
+    const { plugin } = this;
     setting.addButton((button) =>
       button.setButtonText("Check").onClick(async () => {
         const { url, tokenSecret } = plugin.config;

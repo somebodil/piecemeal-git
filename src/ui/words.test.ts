@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { RemoteError } from "../git/protocol.ts";
 import { type Plan, type SyncResult } from "../git/sync.ts";
-import { ago, concerns, explain, files, headline, httpsAddress, list, notes, progressText, restart, worthAsking } from "./words.ts";
+import { ago, concerns, explain, files, fromGit, headline, httpsAddress, list, notes, progressText, restart, worthAsking } from "./words.ts";
 
 describe("the words of the plugin", () => {
   it("says how long ago a sync was", () => {
@@ -33,8 +33,25 @@ describe("the words of the plugin", () => {
   it("takes the address that a host shows for SSH for the one over HTTPS", () => {
     assert.equal(httpsAddress(" git@github.com:you/vault.git "), "https://github.com/you/vault.git");
     assert.equal(httpsAddress("ssh://git@host.example/you/vault.git"), "https://host.example/you/vault.git");
+    assert.equal(httpsAddress("ssh://git@host.example:2222/you/vault.git"), "https://host.example/you/vault.git");
     assert.equal(httpsAddress("https://github.com/you/vault.git"), "https://github.com/you/vault.git");
     assert.equal(httpsAddress("http://name@10.0.0.2:8765/vault.git"), "http://name@10.0.0.2:8765/vault.git");
+  });
+
+  it("takes from git what the plugin can use, and says what is left to give", () => {
+    assert.deepEqual(fromGit({ address: "git@github.com:you/vault.git", branch: "main", authorName: "You", authorEmail: "you@example.com" }, true), {
+      settings: { url: "https://github.com/you/vault.git", branch: "main", authorName: "You", authorEmail: "you@example.com" },
+      lines: ["Taken from git: address https://github.com/you/vault.git, branch main, name You, email you@example.com."],
+    });
+    // Another repository without a branch checked out: a branch given before is not one of it
+    assert.deepEqual(fromGit({ address: "https://you:secret@host.example/vault.git" }, false), {
+      settings: { url: "https://you@host.example/vault.git", branch: "" },
+      lines: ["Taken from git: address https://you@host.example/vault.git.", "The token is still to be given."],
+    });
+    const local = fromGit({ address: "/srv/vault.git", branch: "main", authorName: "You" }, false);
+    assert.deepEqual(local.settings, { authorName: "You" });
+    assert.match(local.lines[1], /^Git reaches the repository at \/srv\/vault\.git, which is no address over HTTPS/);
+    assert.deepEqual(fromGit({ branch: "main" }, false), { settings: {}, lines: ["Nothing was taken from git.", "Git knows no address for this vault. Give it yourself."] });
   });
 
   it("asks before a first sync of two sides that both hold files, and before many files go", () => {
