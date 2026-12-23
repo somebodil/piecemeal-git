@@ -4,6 +4,7 @@ type: meta
 
 ## 규칙
 
+- 플러그인이 달라지는 수정은 마칠 때마다 릴리스까지.
 - 시간 재기: `node tests/bench.ts [노트 수]`, `node --expose-gc tests/diffbench.ts`.
 - `src/git`에 Obsidian API를 넣지 않음: 파일·네트워크·다른 플러그인 끄고 켜기는 `src/platform`.
 
