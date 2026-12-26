@@ -74,6 +74,12 @@ describe("verdict", () => {
       "note[!0-9].md",
       "\\#literal",
       "trailing   ",
+      "[[:digit:]][[:upper:]x].md",
+      "esc[a\\]].md",
+      "run[z-ab-c].md",
+      "one[!a]two",
+      "never[closed",
+      "backslash\\",
       ".obsidian/workspace*",
       "!build/kept.md",
       "",
@@ -83,11 +89,14 @@ describe("verdict", () => {
       "top.md", "sub/top.md", "docs/a.pdf", "docs/sub/a.pdf", "x/docs/a.pdf", "cache", "a/b/cache", "a/cache/file",
       "logs/x", "logs/a/b", "logs", "a/z.md", "a/b/c/z.md", "b/a/z.md", "Draft1.md", "draftx.md", "drafts/x.md",
       "noteA.md", "note1.md", "#literal", "trailing", "trailing   ", ".obsidian/workspace.json", ".obsidian/app.json",
-      "한글.tmp", "폴더/한글.md",
+      "한글.tmp", "폴더/한글.md", "1A.md", "1x.md", "1a.md", "esca.md", "esc].md", "escb.md", "runb.md", "rund.md",
+      "onebtwo", "one/two", "never[closed", "neverc", "backslash", "backslash\\",
     ];
     const dir = mkdtempSync(path.join(tmpdir(), "piecemeal-ignore-"));
     try {
       execFileSync("git", ["init", "-q"], { cwd: dir });
+      // Git on a Mac and on Windows does not tell capital letters from small ones
+      execFileSync("git", ["config", "core.ignorecase", "false"], { cwd: dir });
       writeFileSync(path.join(dir, ".gitignore"), gitignore);
       const ignores = matcher(gitignore);
       for (const candidate of paths) {

@@ -18,6 +18,68 @@ interface Rule {
 
 const REGEX_SPECIAL = /[.*+?^${}()|[\]\\/]/g;
 
+/** The kinds of letters that can be named in brackets, as in `[[:digit:]]`. For git only those of ASCII are of a kind. */
+const KINDS: Record<string, string> = {
+  alnum: "0-9A-Za-z",
+  alpha: "A-Za-z",
+  blank: " \\t",
+  cntrl: "\\x00-\\x1f\\x7f",
+  digit: "0-9",
+  graph: "!-~",
+  lower: "a-z",
+  print: " -~",
+  punct: "!-\\/:-@\\[-`{-~",
+  space: "\\s",
+  upper: "A-Z",
+  xdigit: "0-9A-Fa-f",
+};
+
+/**
+ * What stands in brackets from `start` on, as git reads it: letters, runs of
+ * letters like `a-z`, and kinds of letters. Null if they are never closed.
+ * @returns a regular expression for one such letter, and where the closing bracket is
+ */
+function letters(line: string, start: number): { regex: string; end: number } | null {
+  let at = start;
+  const not = line[at] === "!" || line[at] === "^";
+  if (not) {
+    at++;
+  }
+  const one = (c: string): string => c.replace(/[\\\]^-]/g, "\\$&");
+  /** The letter that stands at `at`, which a backslash may come before */
+  const letter = (): string | undefined => line[line[at] === "\\" ? ++at : at];
+  let body = "";
+  // A closing bracket that comes first is one of the letters
+  for (let first = true; first || line[at] !== "]"; first = false, at++) {
+    const kind = /^\[:([a-z]+):\]/.exec(line.slice(at));
+    if (kind !== null) {
+      if (!Object.hasOwn(KINDS, kind[1])) {
+        return null;
+      }
+      body += KINDS[kind[1]];
+      at += kind[0].length - 1;
+      continue;
+    }
+    const from = letter();
+    if (from === undefined) {
+      return null;
+    }
+    if (line[at + 1] !== "-" || line[at + 2] === undefined || line[at + 2] === "]") {
+      body += one(from);
+      continue;
+    }
+    at += 2;
+    const to = letter();
+    if (to === undefined) {
+      return null;
+    }
+    // From one to an earlier one, as in `[z-a]`, fits nothing
+    body += from <= to ? `${one(from)}-${one(to)}` : "";
+  }
+  // Whatever it says, it does not stand for the slash between two names
+  return { regex: `(?!\\/)[${not ? "^" : ""}${body}]`, end: at };
+}
+
 /** One line of `.gitignore` as a rule, or null for a comment, an empty line, and one that can match nothing. */
 function compile(raw: string): Rule | null {
   let line = raw.replace(/\r$/, "");
@@ -47,7 +109,11 @@ function compile(raw: string): Rule | null {
   let folder: string | undefined;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === "\\" && i + 1 < line.length) {
+    if (c === "\\") {
+      if (i + 1 === line.length) {
+        // A backslash with nothing after it fits nothing for git
+        return null;
+      }
       out += line[++i].replace(REGEX_SPECIAL, "\\$&");
     } else if (c === "*") {
       if (line[i + 1] === "*") {
@@ -72,32 +138,19 @@ function compile(raw: string): Rule | null {
     } else if (c === "?") {
       out += "[^/]";
     } else if (c === "[") {
-      let j = i + 1;
-      if (line[j] === "!" || line[j] === "^") j++;
-      if (line[j] === "]") j++;
-      while (j < line.length && line[j] !== "]") j++;
-      if (j >= line.length) {
-        out += "\\[";
-        continue;
+      const found = letters(line, i + 1);
+      if (found === null) {
+        // Never closed: fits nothing for git either
+        return null;
       }
-      let body = line.slice(i + 1, j);
-      const not = body.startsWith("!") || body.startsWith("^");
-      if (not) {
-        body = body.slice(1);
-      }
-      out += `[${not ? "^" : ""}${body.replace(/[\\\]^]/g, "\\$&")}]`;
-      i = j;
+      out += found.regex;
+      i = found.end;
     } else {
       out += c.replace(REGEX_SPECIAL, "\\$&");
     }
   }
   const whole = (body: string): RegExp => new RegExp(anchored ? `^${body}$` : `^(?:.*/)?${body}$`);
-  try {
-    return { negated, dirOnly, regex: whole(out), folder: folder === undefined ? undefined : whole(folder) };
-  } catch {
-    // Letters from one to an earlier one, as in `[z-a]`, which fit nothing for git either
-    return null;
-  }
+  return { negated, dirOnly, regex: whole(out), folder: folder === undefined ? undefined : whole(folder) };
 }
 
 /** The lines of one `.gitignore`. The last line that matches a path decides. */

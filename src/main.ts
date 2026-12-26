@@ -53,6 +53,12 @@ export default class PiecemealGitPlugin extends Plugin {
   /** What the last sync did, file by file. Known until Obsidian closes. */
   lastResult: SyncResult | null = null;
   running = false;
+  /**
+   * True while files are put back or settled. No sync starts then: a file
+   * that makes room for what comes in its place is away for a moment, and
+   * would pass for one that was removed.
+   */
+  private writing = false;
   /** How far the sync is that runs */
   private progress: Progress | null = null;
   /** The timer of the syncs that start by themselves */
@@ -562,8 +568,8 @@ export default class PiecemealGitPlugin extends Plugin {
     }
     if (missing.size > 0) {
       const { options } = this.common();
-      const fetched = await fetchPack(options.http, options.remote, { wants: [...missing] });
-      for (const object of await parsePack(fetched.pack)) {
+      const pack = await fetchPack(options.http, options.remote, { wants: [...missing] });
+      for (const object of await parsePack(pack)) {
         if (object.type === "blob" && missing.delete(object.oid)) {
           found.set(object.oid, object.data);
           this.contents.set(object.oid, object.data);
@@ -617,7 +623,9 @@ export default class PiecemealGitPlugin extends Plugin {
               after: "Mine",
               start: 1,
               save: async (text) => {
-                await this.put(change.path, new TextEncoder().encode(text));
+                if (!(await this.put(change.path, new TextEncoder().encode(text)))) {
+                  return false;
+                }
                 new Notice(`${change.path} holds what you chose. What it held went where Obsidian puts files that you delete.`);
                 return true;
               },
@@ -691,20 +699,41 @@ export default class PiecemealGitPlugin extends Plugin {
     return new PluginPause(this.app, this.manifest.id, this.app.vault.configDir);
   }
 
-  /** Writes a file of the vault in place of what it holds. What it held goes where Obsidian puts files that are deleted, where it has a place for it. */
-  private async put(path: string, data: Uint8Array): Promise<void> {
-    const { fs } = this.common();
-    const pause = this.pause();
-    await pause.pause([path]);
-    try {
-      if ((await fs.stat(path)) !== null) {
-        await fs.discard?.(path);
-      }
-      await fs.write(path, data);
-    } finally {
-      await pause.resume();
+  /** Does what writes files of the vault while no sync runs, and lets none start before it is done. Says so and returns false where that cannot be now. */
+  private async alone(write: () => Promise<boolean>): Promise<boolean> {
+    if (this.running || this.writing) {
+      new Notice(`${this.running ? "A sync is running." : "Files are still being written."} Try again when it is done.`);
+      return false;
     }
-    this.changedSince();
+    this.writing = true;
+    try {
+      return await write();
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  /** Writes a file of the vault in place of what it holds. What it held goes where Obsidian puts files that are deleted, where it has a place for it. */
+  private put(path: string, data: Uint8Array): Promise<boolean> {
+    return this.alone(async () => {
+      const { fs } = this.common();
+      const pause = this.pause();
+      await pause.pause([path]);
+      try {
+        if ((await fs.stat(path)) !== null) {
+          await fs.discard?.(path);
+        }
+        await fs.write(path, data);
+        return true;
+      } catch (error) {
+        console.error("piecemeal-git: a file could not be written", error);
+        new Notice(`${path} could not be written. What it held may be where Obsidian puts files that you delete. ${explain(error)}`, 0);
+        return false;
+      } finally {
+        await pause.resume();
+        this.changedSince();
+      }
+    });
   }
 
   /**
@@ -730,6 +759,11 @@ export default class PiecemealGitPlugin extends Plugin {
     ) {
       return false;
     }
+    return this.alone(() => this.putBack(changes));
+  }
+
+  /** Puts files back to what they held at the last sync, and says how it went. */
+  private async putBack(changes: LocalChange[]): Promise<boolean> {
     // What was said of a try that failed holds no more once another one is made
     this.revertFailed?.hide();
     this.revertFailed = null;
@@ -893,10 +927,6 @@ export default class PiecemealGitPlugin extends Plugin {
    * @returns true if it was done
    */
   async settle(path: string, choice: Choice): Promise<boolean> {
-    if (this.running) {
-      new Notice("A sync is running. Choose again when it is done.");
-      return false;
-    }
     if (!(await this.settleFiles(new Map([[path, choice]])))) {
       return false;
     }
@@ -936,21 +966,23 @@ export default class PiecemealGitPlugin extends Plugin {
    * Settles files all at once, and shows what the sync waits for afterwards.
    * Says why where it fails: what was settled before that stays settled.
    */
-  private async settleFiles(choices: Map<string, Choice>): Promise<boolean> {
-    const pause = this.pause();
-    try {
-      await resolve({ ...this.common().options, beforeWrite: pause.pause }, choices);
-      return true;
-    } catch (error) {
-      console.error("piecemeal-git: files could not be settled", error);
-      const what = choices.size === 1 ? [...choices.keys()][0] : `Of the ${choices.size} files, some`;
-      new Notice(`${what} could not be settled. ${explain(error)}`, 0);
-      return false;
-    } finally {
-      await pause.resume();
-      this.changedSince();
-      await this.loadConflicts();
-    }
+  private settleFiles(choices: Map<string, Choice>): Promise<boolean> {
+    return this.alone(async () => {
+      const pause = this.pause();
+      try {
+        await resolve({ ...this.common().options, beforeWrite: pause.pause }, choices);
+        return true;
+      } catch (error) {
+        console.error("piecemeal-git: files could not be settled", error);
+        const what = choices.size === 1 ? [...choices.keys()][0] : `Of the ${choices.size} files, some`;
+        new Notice(`${what} could not be settled. ${explain(error)}`, 0);
+        return false;
+      } finally {
+        await pause.resume();
+        this.changedSince();
+        await this.loadConflicts();
+      }
+    });
   }
 
   /** Syncs once no file waits any more, which is what the files were settled for. */
@@ -991,9 +1023,9 @@ export default class PiecemealGitPlugin extends Plugin {
    * @returns what the sync did, or null if it did not run or failed
    */
   async sync(unasked = false): Promise<SyncResult | null> {
-    if (this.running) {
+    if (this.running || this.writing) {
       if (!unasked) {
-        new Notice("A sync is running already.");
+        new Notice(this.running ? "A sync is running already." : "Files are still being written. Try again when it is done.");
       }
       return null;
     }

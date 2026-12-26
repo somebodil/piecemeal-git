@@ -3,6 +3,14 @@ import * as path from "node:path";
 import { type FileStat, type Fs } from "../src/git/fs.ts";
 import { type Http } from "../src/git/http.ts";
 
+/** `none` where there is no such file or folder. One that is there and cannot be read must not pass for one that is gone. */
+function ifGone<T>(error: unknown, none: T): T {
+  if (["ENOENT", "ENOTDIR", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+    return none;
+  }
+  throw error;
+}
+
 /** The files of a folder on disk. For the tests, and for trying the sync from a terminal. */
 export class NodeFs implements Fs {
   private readonly root: string;
@@ -18,8 +26,8 @@ export class NodeFs implements Fs {
   async read(p: string): Promise<Uint8Array | null> {
     try {
       return new Uint8Array(await fsp.readFile(this.abs(p)));
-    } catch {
-      return null;
+    } catch (error) {
+      return ifGone(error, null);
     }
   }
 
@@ -74,8 +82,8 @@ export class NodeFs implements Fs {
       // A link is a file of its own, whatever it points to
       const st = await fsp.lstat(this.abs(p));
       return st.isFile() || st.isSymbolicLink() ? { size: st.size, mtime: Math.floor(st.mtimeMs) } : null;
-    } catch {
-      return null;
+    } catch (error) {
+      return ifGone(error, null);
     }
   }
 
@@ -92,8 +100,8 @@ export class NodeFs implements Fs {
     let entries;
     try {
       entries = await fsp.readdir(this.abs(dir), { withFileTypes: true });
-    } catch {
-      return out;
+    } catch (error) {
+      return ifGone(error, out);
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {

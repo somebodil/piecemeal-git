@@ -260,6 +260,12 @@ interface State {
    */
   taking?: Record<string, Entry>;
   /**
+   * The texts that a sync was about to write put together, noted before the
+   * first of them was written: the id of what the file held, and of what was
+   * to come. One that holds neither may have been cut off as it was written.
+   */
+  merging?: Record<string, string[]>;
+  /**
    * Files that both sides changed and that could not be put together, by
    * their path: the version of the remote that the one of the vault stands
    * against. While there is one, a sync takes nothing and sends nothing.
@@ -634,8 +640,8 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     if (batch.size === 0) {
       return;
     }
-    const fetched = await fetchPack(http, remote, { wants: [...batch] });
-    for (const object of await parsePack(fetched.pack)) {
+    const pack = await fetchPack(http, remote, { wants: [...batch] });
+    for (const object of await parsePack(pack)) {
       if (object.type === "blob") {
         held.set(object.oid, object.data);
       }
@@ -775,6 +781,7 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
     delete state.absent[path];
     delete state.large?.[path];
     delete state.taking?.[path];
+    delete state.merging?.[path];
     if (choice === "theirs") {
       // As agreed on, so that it is not read again: a file that is too large to read could not be
       const stat = await fs.stat(path);
@@ -795,8 +802,8 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
       if (batch.length === 0) {
         return;
       }
-      const fetched = await fetchPack(options.http, options.remote, { wants: [...new Set(batch.map((path) => waiting[path].oid))] });
-      const byOid = new Map((await parsePack(fetched.pack)).map((object) => [object.oid, object.data]));
+      const pack = await fetchPack(options.http, options.remote, { wants: [...new Set(batch.map((path) => waiting[path].oid))] });
+      const byOid = new Map((await parsePack(pack)).map((object) => [object.oid, object.data]));
       for (const path of batch) {
         const theirs = waiting[path];
         const data = byOid.get(theirs.oid);
@@ -1274,14 +1281,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const first = !lost && (saved === null || state.commit === null || state.joining === true);
 
   const fetchCommit = async (oid: string, have: string | null): Promise<void> => {
-    const fetched = await fetchPack(http, remote, {
+    const pack = await fetchPack(http, remote, {
       wants: [oid],
       haves: have === null ? [] : [have],
       shallow: have === null ? [] : [have],
       depth: 1,
       filter: "blob:none",
     });
-    for (const object of await parsePack(fetched.pack, (id) => store.read(id))) {
+    for (const object of await parsePack(pack, (id) => store.read(id))) {
       if (object.type === "commit" || object.type === "tree") {
         await store.write(object, object.oid);
       }
@@ -1373,8 +1380,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       wants.set(t.oid, [...(wants.get(t.oid) ?? []), path]);
     }
     if (wants.size > 0) {
-      const fetched = await fetchPack(http, remote, { wants: [...wants.keys()] });
-      for (const object of await parsePack(fetched.pack)) {
+      const pack = await fetchPack(http, remote, { wants: [...wants.keys()] });
+      for (const object of await parsePack(pack)) {
         for (const path of wants.get(object.oid) ?? []) {
           rulesToCome.set(path, decode(object.data));
         }
@@ -1698,6 +1705,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const replaced = new Set<string>();
   /** Files whose changes on this device give way to the remote (`dropLocal`) */
   const dropped = new Set<string>();
+  const mergingBefore = new Map(Object.entries(state.merging ?? {}));
+  /** True for a file that a sync that was cut off was about to write, and that holds something else than what was to come */
+  const mayBeCutOff = (path: string, h: Entry): boolean => taking.has(path) || mergingBefore.get(path)?.includes(h.oid) === false;
   /** True if a file is no longer what the scan saw. Such a file is left for the next sync. */
   const changedSinceScan = async (path: string): Promise<boolean> => {
     const seen = stats.get(path);
@@ -1799,9 +1809,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // Never synced with this remote: the remote is right
       downloads.push({ path, entry: t });
       replaced.add(path);
-    } else if (options.mergeText !== false && b !== undefined && isFile(b) && isFile(h) && isFile(t) && !taking.has(path)) {
-      // Not a file that a sync that was cut off was about to write, and that holds something else:
-      // it may have been cut off as it was written, and what is missing would look like lines taken away
+    } else if (options.mergeText !== false && b !== undefined && isFile(b) && isFile(h) && isFile(t) && !mayBeCutOff(path, h)) {
+      // Of a file that was cut off as it was written, what is missing would look like lines taken away
       bothChanged.push({ path, b, h, t });
     } else {
       conflicts.set(path, t);
@@ -1825,8 +1834,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   /** What the remote holds of contents, by their ids. Null where it does not give one of them. */
   const fetchTexts = async (wants: string[]): Promise<Map<string, Uint8Array> | null> => {
     try {
-      const fetched = await fetchPack(http, remote, { wants: [...new Set(wants)] });
-      return new Map((await parsePack(fetched.pack)).map((object) => [object.oid, object.data]));
+      const pack = await fetchPack(http, remote, { wants: [...new Set(wants)] });
+      return new Map((await parsePack(pack)).map((object) => [object.oid, object.data]));
     } catch (error) {
       // A remote that no longer has the text as it was, after its history was rewritten
       if (!(error instanceof RemoteError) || error instanceof RejectedError) {
@@ -1876,6 +1885,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
    * a batch is kept in mind until then.
    */
   const merging = new Map<string, Made | null>();
+  /** For each of them, the id of what the file holds, and of what is to come */
+  const mergedIds = new Map<string, string[]>();
   {
     let held = 0;
     // A few texts at a time, by their size here: what the remote holds of them is about as large again, twice
@@ -1887,11 +1898,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           result.busy.push(path);
         } else if (made === null) {
           conflicts.set(path, there.get(path)!);
-        } else if (held + made.raw.length + made.both.length <= options.batchBytes) {
-          held += made.raw.length + made.both.length;
-          merging.set(path, made);
         } else {
-          merging.set(path, null);
+          mergedIds.set(path, [here.get(path)!.oid, (await asSent(path, made.both, knownOf(path))).oid]);
+          const size = made.raw.length + made.both.length;
+          const fits = held + size <= options.batchBytes;
+          held += fits ? size : 0;
+          merging.set(path, fits ? made : null);
         }
       }
       batch = [];
@@ -1965,6 +1977,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   }
 
   // --- Write what was put together -------------------------------------------
+  // Noted first, as what is taken is. If the sync is stopped as it writes one of them, the next one
+  // does not take what is missing of it for a change of this device.
+  if (merging.size > 0) {
+    savedText = JSON.stringify({ ...state, merging: Object.fromEntries(mergedIds) } satisfies State);
+    await fs.write(statePath, encode(savedText));
+  }
   for (const { path, b, h, t } of bothChanged) {
     if (!merging.has(path)) {
       continue;
@@ -2112,6 +2130,11 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   };
 
   try {
+    if (merging.size > 0) {
+      // All of them are written. What a person changes in one of them from here on is a change like any other.
+      await saveState();
+    }
+
     // --- Give what this device changed --------------------------------------
     // Sending comes first. If the sync stops after it, the next one finds the
     // remote ahead and simply takes what is left to take.
@@ -2444,8 +2467,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         if (batch.length === 0) {
           return;
         }
-        const fetched = await fetchPack(http, remote, { wants: batch });
-        const byOid = new Map((await parsePack(fetched.pack)).map((object) => [object.oid, object]));
+        const pack = await fetchPack(http, remote, { wants: batch });
+        const byOid = new Map((await parsePack(pack)).map((object) => [object.oid, object]));
         for (const oid of batch) {
           const object = byOid.get(oid);
           if (object === undefined || object.type !== "blob") {

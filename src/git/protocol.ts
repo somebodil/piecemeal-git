@@ -186,8 +186,10 @@ export async function lsRefs(http: Http, remote: Remote): Promise<Refs> {
     FLUSH,
   ]);
   const refs: Refs = { heads: new Map() };
+  let ended = false;
   for (const packet of readPkts(body)) {
     if (packet.type !== "data") {
+      ended = packet.type === "flush";
       continue;
     }
     const line = lineText(packet.data);
@@ -205,6 +207,10 @@ export async function lsRefs(http: Http, remote: Remote): Promise<Refs> {
       refs.heads.set(name, oid);
     }
   }
+  if (!ended) {
+    // A shorter answer would pass for the one of a repository without that branch, or without any
+    throw new RemoteError("fetch: the server's answer was cut off");
+  }
   return refs;
 }
 
@@ -221,18 +227,12 @@ export interface FetchOptions {
   filter?: string;
 }
 
-export interface FetchResult {
-  pack: Uint8Array;
-  /** Commits that the server sent without their parents */
-  shallow: string[];
-}
-
 /** Asks for objects and returns the pack that holds them. */
 export async function fetchPack(
   http: Http,
   remote: Remote,
   options: FetchOptions,
-): Promise<FetchResult> {
+): Promise<Uint8Array> {
   const lines = [
     pkt("command=fetch\n"),
     pkt(`${AGENT}\n`),
@@ -259,7 +259,6 @@ export async function fetchPack(
   lines.push(pkt("done\n"), FLUSH);
   const body = await uploadPack(http, remote, lines);
 
-  const result: FetchResult = { pack: new Uint8Array(0), shallow: [] };
   const packParts: Uint8Array[] = [];
   let section = "";
   for (const packet of readPkts(body)) {
@@ -283,15 +282,13 @@ export async function fetchPack(
     throwIfError(line);
     if (section === "") {
       section = line;
-    } else if (section === "shallow-info" && line.startsWith("shallow ")) {
-      result.shallow.push(line.slice("shallow ".length));
     }
   }
-  result.pack = concat(packParts);
-  if (result.pack.length === 0) {
+  const pack = concat(packParts);
+  if (pack.length === 0) {
     throw new RemoteError("fetch: the server sent no pack");
   }
-  return result;
+  return pack;
 }
 
 export interface PushOptions {

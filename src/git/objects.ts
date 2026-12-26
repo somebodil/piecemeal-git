@@ -44,6 +44,21 @@ export interface TreeEntry {
   oid: string;
 }
 
+/** Fails for bytes that are no UTF-8, and keeps a mark of the byte order */
+const nameDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * The name of a file or a folder. One that is not UTF-8 cannot be kept as it
+ * is: it would go back under another name, and two such names could be one.
+ */
+function nameOf(bytes: Uint8Array): string {
+  try {
+    return nameDecoder.decode(bytes);
+  } catch {
+    throw new Error(`The repository holds a name that is not UTF-8, "${decode(bytes)}". Give it another name there, on a computer.`);
+  }
+}
+
 export function parseTree(data: Uint8Array): TreeEntry[] {
   const entries: TreeEntry[] = [];
   let pos = 0;
@@ -55,7 +70,7 @@ export function parseTree(data: Uint8Array): TreeEntry[] {
     }
     entries.push({
       mode: decode(data.subarray(pos, space)),
-      name: decode(data.subarray(space + 1, zero)),
+      name: nameOf(data.subarray(space + 1, zero)),
       oid: toHex(data.subarray(zero + 1, zero + 21)),
     });
     pos = zero + 21;
@@ -132,5 +147,7 @@ export function signature(name: string, email: string, when: Date): string {
   const sign = minutes < 0 ? "-" : "+";
   const abs = Math.abs(minutes);
   const zone = `${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}${String(abs % 60).padStart(2, "0")}`;
-  return `${name} <${email}> ${seconds} ${zone}`;
+  // As git does: with one of these in it, no server would take the commit
+  const [who, where] = [name, email].map((text) => text.replace(/[<>\n\0]/g, "").trim());
+  return `${who} <${where}> ${seconds} ${zone}`;
 }

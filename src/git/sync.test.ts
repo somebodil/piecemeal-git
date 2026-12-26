@@ -585,6 +585,98 @@ describe("sync", () => {
     assert.deepEqual([again.conflicts, again.downloaded, again.uploaded], [[], [], []]);
   });
 
+  it("stops at a text that it put together and that was cut off as it was written, and puts together again one that was not", async () => {
+    const lines = (first: string, middle: string): string => `${first}\nb\nc\n${middle}\ne\nf\n`;
+    const w = setup({ "a.md": lines("a", "d"), "b.md": lines("a", "d"), "c.md": lines("a", "d") });
+    await w.syncPhone();
+    w.commitThere({ "a.md": lines("A", "d"), "b.md": lines("A", "d"), "c.md": lines("A", "d") }, "from the computer");
+    for (const file of ["a.md", "b.md", "c.md"]) {
+      w.writePhone(file, lines("a", "D"));
+    }
+    // The app is stopped in the middle of the second text: nothing reaches the disk after that
+    const killed = new NodeFs(w.phoneDir);
+    const write = killed.write.bind(killed);
+    let dead = false;
+    killed.write = async (file, data) => {
+      if (!dead) {
+        dead = file === "b.md";
+        await write(file, dead ? data.subarray(0, 8) : data);
+      }
+      if (dead) {
+        throw new Error("stopped");
+      }
+    };
+    await assert.rejects(w.syncPhone({ fs: killed }), /stopped/);
+    assert.deepEqual(["a.md", "b.md", "c.md"].map((file) => w.readPhone(file)), [lines("A", "D"), "A\nb\nc\nD\n", lines("a", "D")]);
+
+    // Put together, the text would have gone to the repository without its last lines
+    const result = await w.syncPhone();
+    assert.deepEqual([result.conflicts, result.merged, result.uploaded], [["b.md"], [], []]);
+    await resolveOne(w.options(), "b.md", "theirs");
+    const after = await w.syncPhone();
+    assert.deepEqual([after.conflicts, after.merged.sort(), after.uploaded.sort()], [[], ["a.md", "c.md"], ["a.md", "c.md"]]);
+    w.pullPc();
+    assert.deepEqual(["a.md", "b.md", "c.md"].map((file) => w.readPc(file)), [lines("A", "D"), lines("A", "d"), lines("A", "D")]);
+    const state = JSON.parse(readFileSync(path.join(w.phoneDir, ".piecemeal/state.json"), "utf8")) as { merging?: unknown };
+    assert.equal(state.merging, undefined);
+  });
+
+  it("puts a text together that a person changed again after a sync that was stopped while it sent the result", async () => {
+    const w = setup({ "note.md": "one\ntwo\nthree\nfour\nfive\n" });
+    await w.syncPhone();
+    w.commitThere({ "note.md": "ONE\ntwo\nthree\nfour\nfive\n" }, "from the computer");
+    w.writePhone("note.md", "one\ntwo\nthree\nfour\nFIVE\n");
+    const killed = new NodeFs(w.phoneDir);
+    const write = killed.write.bind(killed);
+    let dead = false;
+    killed.write = (file, data) => (dead ? Promise.reject(new Error("stopped")) : write(file, data));
+    const http: SyncOptions["http"] = (request) => {
+      dead = request.url.endsWith("/git-receive-pack");
+      return dead ? Promise.reject(new Error("stopped")) : nodeHttp(request);
+    };
+    await assert.rejects(w.syncPhone({ fs: killed, http }), /stopped/);
+    w.writePhone("note.md", "ONE\ntwo\nTHREE\nfour\nFIVE\n");
+    const result = await w.syncPhone();
+    assert.deepEqual([result.merged, result.conflicts], [["note.md"], []]);
+    w.pullPc();
+    assert.equal(w.readPc("note.md"), "ONE\ntwo\nTHREE\nfour\nFIVE\n");
+  });
+
+  it("changes nothing when the answer that names the branches is cut off", async () => {
+    const w = setup({ "a.md": "a\n" });
+    await w.syncPhone();
+    w.writePhone("a.md", "a from the phone\n");
+    const state = (): string => readFileSync(path.join(w.phoneDir, ".piecemeal/state.json"), "utf8");
+    const before = state();
+    for (const keep of [0, 0.5]) {
+      const http: SyncOptions["http"] = async (request) => {
+        const response = await nodeHttp(request);
+        const asksForBranches = Buffer.from(request.body ?? []).includes("command=ls-refs");
+        // The first line of the two that name HEAD and the branch, or nothing at all
+        return asksForBranches ? { ...response, body: response.body.subarray(0, keep === 0 ? 0 : parseInt(Buffer.from(response.body.subarray(0, 4)).toString(), 16)) } : response;
+      };
+      await assert.rejects(w.syncPhone({ http }), /cut off/);
+      assert.equal(state(), before);
+    }
+    assert.deepEqual((await w.syncPhone()).uploaded, ["a.md"]);
+  });
+
+  it("stops at a name that is not UTF-8, and leaves it as the repository has it", async () => {
+    const w = setup({ "a.md": "a\n" });
+    await w.syncPhone();
+    const repo = path.basename(w.url);
+    const blob = server.gitWith("euc-kr\n", repo, "hash-object", "-w", "--stdin");
+    const entry = (name: Buffer): Buffer => Buffer.concat([Buffer.from("100644 "), name, Buffer.from([0]), Buffer.from(blob, "hex")]);
+    // Two names of a letter each, as an old Korean Windows writes them. Read as UTF-8 they are the same.
+    const tree = server.gitWith(Buffer.concat([entry(Buffer.from([0xb0, 0xa1])), entry(Buffer.from([0xb3, 0xaa]))]), repo, "hash-object", "-t", "tree", "-w", "--stdin");
+    const commit = server.git(repo, "commit-tree", tree, "-p", "main", "-m", "old names");
+    server.git(repo, "update-ref", "refs/heads/main", commit);
+    w.writePhone("b.md", "b\n");
+    await assert.rejects(w.syncPhone(), /not UTF-8/);
+    assert.equal(server.git(repo, "rev-parse", "main"), commit);
+    assert.deepEqual([w.readPhone("a.md"), w.readPhone("b.md")], ["a\n", "b\n"]);
+  });
+
   it("takes a version of the repository that is too large for one answer in pieces, when a person keeps it", async () => {
     const bin = (byte: number, size: number): Buffer => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, byte]), Buffer.alloc(size - 6, byte)]);
     const w = setup({ "big.png": bin(1, 11) });

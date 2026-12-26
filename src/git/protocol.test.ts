@@ -43,10 +43,9 @@ describe("the git protocol against a real server", () => {
 
   it("gets a commit and its folders without the contents of the files", async () => {
     const tip = server.git("seed", "rev-parse", "HEAD");
-    const result = await fetchPack(nodeHttp, { url }, { wants: [tip], depth: 1, filter: "blob:none" });
-    const objects = await parsePack(result.pack);
+    const fetched = await fetchPack(nodeHttp, { url }, { wants: [tip], depth: 1, filter: "blob:none" });
+    const objects = await parsePack(fetched);
     assert.deepEqual(objects.map((o) => o.type).sort(), ["commit", "tree"]);
-    assert.deepEqual(result.shallow, [tip]);
     const commit = parseCommit(objects.find((o) => o.type === "commit")!.data);
     const tree = parseTree(objects.find((o) => o.oid === commit.tree)!.data);
     assert.deepEqual(tree.map((e) => e.name).sort(), ["a.md", "b.md", "한글 노트.md"]);
@@ -54,8 +53,8 @@ describe("the git protocol against a real server", () => {
 
   it("gets chosen files by their ids, and undoes the deltas between them", async () => {
     const ids = ["a.md", "b.md"].map((name) => server.git("seed", "rev-parse", `HEAD:${name}`));
-    const result = await fetchPack(nodeHttp, { url }, { wants: ids });
-    const objects = await parsePack(result.pack);
+    const fetched = await fetchPack(nodeHttp, { url }, { wants: ids });
+    const objects = await parsePack(fetched);
     assert.deepEqual(objects.map((o) => o.oid).sort(), [...ids].sort());
     for (const object of objects) {
       assert.equal(await objectId(object), object.oid);
@@ -64,15 +63,15 @@ describe("the git protocol against a real server", () => {
 
   it("reads a whole clone, deltas and all, to the same objects as git", async () => {
     const tip = server.git("seed", "rev-parse", "HEAD");
-    const result = await fetchPack(nodeHttp, { url }, { wants: [tip] });
-    const objects = await parsePack(result.pack);
+    const fetched = await fetchPack(nodeHttp, { url }, { wants: [tip] });
+    const objects = await parsePack(fetched);
     const expected = server.git("one.git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)");
     assert.deepEqual(objects.map((o) => o.oid).sort(), expected.split("\n").sort());
   });
 
   it("pushes a commit that git accepts, and is refused when the branch has moved", async () => {
     const tip = server.git("seed", "rev-parse", "HEAD");
-    const base = await parsePack((await fetchPack(nodeHttp, { url }, { wants: [tip], depth: 1, filter: "blob:none" })).pack);
+    const base = await parsePack(await fetchPack(nodeHttp, { url }, { wants: [tip], depth: 1, filter: "blob:none" }));
     const old = parseCommit(base.find((o) => o.type === "commit")!.data);
     const entries = parseTree(base.find((o) => o.oid === old.tree)!.data);
 
@@ -82,7 +81,8 @@ describe("the git protocol against a real server", () => {
       type: "tree" as const,
       data: serializeTree([...entries, { mode: "40000", name: "폴더", oid: await objectId(sub) }]),
     };
-    const who = signature("Phone", "phone@example.com", new Date());
+    // What the lines of a commit cannot hold is left out of a name, as git does
+    const who = signature("Phone <at home>", "<phone@example.com>", new Date());
     const commit = {
       type: "commit" as const,
       data: serializeCommit({ tree: await objectId(root), parents: [tip], author: who, committer: who, message: "from the phone\n" }),
@@ -93,6 +93,7 @@ describe("the git protocol against a real server", () => {
     await push(nodeHttp, { url }, { ref: "refs/heads/main", oldOid: tip, newOid, pack });
     assert.equal(server.git("one.git", "rev-parse", "main"), newOid);
     assert.equal(server.git("one.git", "fsck", "--strict"), "");
+    assert.equal(server.git("one.git", "log", "-1", "--format=%an <%ae>", "main"), "Phone at home <phone@example.com>");
     assert.equal(server.git("one.git", "show", "main:폴더/new.md"), "written on a phone");
 
     await assert.rejects(
