@@ -24,11 +24,22 @@ export class ConfirmModal extends Modal {
   override onOpen(): void {
     const { contentEl, plan } = this;
     this.modalEl.addClass("piecemeal-git-modal");
-    this.setTitle(plan.first ? "First sync with this repository" : "This sync removes or replaces many files");
+    const staged = plan.staged ?? [];
+    this.setTitle(plan.first ? "First sync with this repository" : staged.length > 0 ? "Some of your changes are staged" : plan.links.length > 0 ? "Links take the place of files" : "This sync removes or replaces many files");
+    if (staged.length > 0) {
+      contentEl.createEl("p", {
+        text: "You staged a part of your changes with git. This sync sends all of them: what is staged as a commit of its own, and the rest as another one. To send only what is staged, commit it with git, and put the rest away (git stash) before you sync.",
+      });
+    }
     if (plan.first) {
       const rest = "each gets what only the other has. A file that both have is as the repository has it afterwards.";
       contentEl.createEl("p", {
         text: `This vault and the repository have not been synced before. ${plan.drop.length > 0 ? `But for the changes of this device that are dropped, ${rest}` : `Nothing is removed on either side: ${rest}`}`,
+      });
+    }
+    if (plan.links.length > 0) {
+      contentEl.createEl("p", {
+        text: "The repository holds files where this vault has links. Up to version 0.12.1 this plugin sent what a link leads to as if it were in the vault. Now it sends the link itself, as git does. The files that were sent go from the repository and from your other devices, but stay in its history. What the links lead to is not touched. Update the plugin on your other computers before you sync: an old one there would write and remove files through its links.",
       });
     }
     const rows = contentEl.createEl("ul", { cls: "piecemeal-git-plan" });
@@ -48,6 +59,12 @@ export class ConfirmModal extends Modal {
     };
     /** "1 file comes", "3 files come". */
     const say = (n: number, one: string, many: string): string => `${files(n)} ${n === 1 ? one : many}`;
+    if (staged.length > 0) {
+      row(`${say(staged.length, "is", "are")} staged.`, staged);
+    }
+    if (plan.links.length > 0) {
+      row(`${say(plan.links.length, "is a link", "are links")} here, and will be ${plan.links.length === 1 ? "a link" : "links"} in the repository.`, plan.links);
+    }
     if (plan.take > 0) {
       row(`${say(plan.take, "comes", "come")} from the repository into this vault.`);
     }

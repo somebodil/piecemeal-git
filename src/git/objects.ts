@@ -38,6 +38,23 @@ export const MODE_EXECUTABLE = "100755";
 export const MODE_TREE = "40000";
 export const MODE_LINK = "120000";
 
+/** The most bytes that a Mac takes for where a link points. Others take more. */
+const MOST_OF_A_TARGET = 1023;
+
+/** True if a link can point to this: where it cannot, no computer could make the link. */
+export function canBeTarget(data: Uint8Array): boolean {
+  return data.length > 0 && data.length <= MOST_OF_A_TARGET && !data.includes(0);
+}
+
+/**
+ * The mode of a file that stands for a link, where links cannot be made. It
+ * holds where the link points. Somebody who writes a note into it means a
+ * note, so with another text than one line it is a file from then on.
+ */
+export function modeOfLinkFile(data: Uint8Array): string {
+  return canBeTarget(data) && !data.includes(10) ? MODE_LINK : MODE_FILE;
+}
+
 export interface TreeEntry {
   mode: string;
   name: string;
@@ -52,11 +69,31 @@ const nameDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
  * is: it would go back under another name, and two such names could be one.
  */
 function nameOf(bytes: Uint8Array): string {
+  let name: string;
   try {
-    return nameDecoder.decode(bytes);
+    name = nameDecoder.decode(bytes);
   } catch {
     throw new Error(`The repository holds a name that is not UTF-8, "${decode(bytes)}". Give it another name there, on a computer.`);
   }
+  if (leadsAway(name)) {
+    throw new Error(`The repository holds a file or a folder with the name "${name}", which git does not allow either: it could be written outside of the vault, or into its git repository. Nothing was synced.`);
+  }
+  return name;
+}
+
+/**
+ * True for a name that no folder of a repository may hold: one that leads out
+ * of its folder, and one that a disk takes for the folder of git. A server
+ * mostly turns such names away, but does not have to.
+ */
+function leadsAway(name: string): boolean {
+  // Windows ignores dots and blanks at the end of a name, and what comes after a colon. A Mac ignores some letters that are not seen.
+  const plain = name
+    .replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "")
+    .replace(/:.*$/s, "")
+    .replace(/[. ]+$/, "")
+    .toLowerCase();
+  return name === "" || name === "." || name === ".." || name.includes("/") || plain === ".git" || plain === "git~1";
 }
 
 export function parseTree(data: Uint8Array): TreeEntry[] {

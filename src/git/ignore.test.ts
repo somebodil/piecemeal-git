@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { addToBlock, BLOCK_END, BLOCK_START, escapePattern, verdict } from "./ignore.ts";
+import { isGit } from "../../tests/server.ts";
+import { decode, encode } from "./bytes.ts";
+import { addToBlock, BLOCK_END, BLOCK_START, blockPaths, escapePattern, mergeIgnore, takeFromBlock, verdict } from "./ignore.ts";
 
 /**
  * Reads a `.gitignore` the way git does: the last line that matches decides,
@@ -59,7 +61,8 @@ describe("verdict", () => {
     assert.equal(matcher("[z-a].md\n")("z.md", false), false);
   });
 
-  it("decides as git does", () => {
+  // `git check-ignore` before 2.26 also names a file that a rule takes back in
+  it("decides as git does", { skip: !isGit(26) }, () => {
     const gitignore = [
       "# a comment",
       "*.tmp",
@@ -113,5 +116,38 @@ describe("verdict", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the part of .gitignore that the plugin keeps", () => {
+  const with_ = (...paths: string[]): string => addToBlock("*.tmp\n", paths);
+  const merge = (base: string, ours: string, theirs: string): string | null => {
+    const merged = mergeIgnore(encode(base), encode(ours), encode(theirs));
+    return merged === null ? null : decode(merged);
+  };
+
+  it("tells its paths, and gives them back one by one", () => {
+    const names = ["a [1].mp4", "한글 *.mov", "back\\slash", "blank "];
+    assert.deepEqual(blockPaths(with_(...names)), names);
+    assert.equal(takeFromBlock(with_(...names), names.slice(1)), with_(names[0]));
+    assert.equal(takeFromBlock(with_(...names), names), "*.tmp\n");
+    assert.equal(takeFromBlock(addToBlock("", ["a"]), ["a"]), "");
+    assert.equal(takeFromBlock("/a\n", ["a"]), "/a\n");
+    assert.equal(takeFromBlock(`${with_("a")}after\n`, ["a"]), "*.tmp\nafter\n");
+  });
+
+  it("leaves a line alone that a person wrote into it", () => {
+    const text = with_("a").replace("/a\n", "/a\n*.iso\n# mine\n");
+    assert.deepEqual(blockPaths(text), ["a"]);
+    assert.match(takeFromBlock(text, ["a"]), /\*\.iso\n# mine\n/);
+  });
+
+  it("is put together where one side adds to it and the other takes out", () => {
+    assert.equal(merge(with_("a"), with_(), with_("a", "b")), with_("b"));
+    assert.equal(merge(with_("a"), "*.tmp\n", with_("a", "b")), with_("b"));
+    assert.equal(merge(with_("a"), "*.tmp\n", with_("a")), "*.tmp\n");
+    assert.equal(merge("*.tmp\n", with_("a"), with_("b")), with_("a", "b"));
+    assert.equal(merge(with_("a"), with_("a", "b"), with_("a", "c").replace("*.tmp", "*.bak")), with_("a", "b", "c").replace("*.tmp", "*.bak"));
+    assert.equal(merge(with_("a"), with_("a").replace("*.tmp", "1"), with_("a").replace("*.tmp", "2")), null);
   });
 });

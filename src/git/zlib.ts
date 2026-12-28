@@ -5,6 +5,15 @@ import ZStream from "pako/lib/zlib/zstream.js";
 const Z_FINISH = 4;
 const Z_STREAM_END = 1;
 
+/** How large contents are compressed and taken out again apart from the app, where something can do that. Both do what `deflate` and `inflate` do. */
+export interface Apart {
+  deflate: (data: Uint8Array) => Promise<Uint8Array>;
+  inflate: (data: Uint8Array) => Promise<Uint8Array>;
+}
+
+/** What is smaller than this is done with sooner than it is handed over */
+export const APART_BYTES = 1024 * 1024;
+
 export function deflate(data: Uint8Array): Uint8Array {
   return pako.deflate(data);
 }

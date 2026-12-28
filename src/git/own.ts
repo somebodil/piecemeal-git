@@ -9,19 +9,27 @@ import { RemoteError } from "./protocol.ts";
 // it. It makes its requests over HTTP, and these are answered here.
 
 /** A program to run, with all that it is to read. */
-export interface Program {
+interface Program {
   program: string;
   args: string[];
   /** True if `program` is a line for a shell, which may hold arguments too */
   shell?: boolean;
   input: Uint8Array;
-  env: Record<string, string>;
+  /** What is added to the environment of the app, and with undefined, what is taken out of it */
+  env: Record<string, string | undefined>;
   /**
    * Told every piece of the result as it comes. The program is told that
    * there is nothing more to read once this says true, and not before.
    * Without it, right after the input.
    */
   enough?: (piece: Uint8Array) => boolean;
+  /**
+   * The program is ended, with all that it started, once it said nothing for
+   * so many milliseconds. Without it, it runs as long as it takes.
+   */
+  quiet?: number;
+  /** Told what the program says beside its result, as it says it */
+  onSaid?: (text: string) => void;
 }
 
 /** What a program that ended left behind. */
@@ -30,6 +38,8 @@ export interface Ended {
   out: Uint8Array;
   /** What it said beside its result */
   said: string;
+  /** True if it was ended because it said nothing for too long */
+  tooLong?: boolean;
 }
 
 /** Runs a program in the folder of the repository. Fails if it could not be started. */

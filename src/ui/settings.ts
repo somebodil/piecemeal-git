@@ -1,19 +1,19 @@
-import { type App, PluginSettingTab, requireApiVersion, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { type App, Platform, PluginSettingTab, requireApiVersion, SecretComponent, Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { droppedPaths } from "../git/drop.ts";
 import { sshAddress } from "../git/own.ts";
-import { lsRefs, mayWrite } from "../git/protocol.ts";
+import { mayWrite } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
 import { type Settings } from "./stored.ts";
-import { explain, gitAddress, httpsAddress, withGit } from "./words.ts";
+import { explain, gitAddress, httpsAddress, sameAddress, withGit } from "./words.ts";
 
-/** A row of the settings: what it is called, and which of the settings it holds. */
-type Row = { name: string; desc?: string } & (
+/** A row of the settings: what it is called, which of the settings it holds, and where it is shown if not everywhere. */
+type Row = { name: string; desc?: string; only?: "phone" | "computer" } & (
   | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device" | "dropPaths"; placeholder: string; validate?: (value: string) => string | undefined }
   | { type: "secret"; key: "tokenSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
   /** A row that holds none of the settings, and is drawn by the tab */
-  | { type: "drawn"; key: "check" }
+  | { type: "drawn"; key: "way" | "check" }
 );
 
 /** The rows in the order and under the headings in which they are shown. */
@@ -21,6 +21,7 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
   {
     heading: "Repository",
     rows: [
+      { type: "drawn", key: "way", name: "How this vault is synced", only: "computer" },
       {
         type: "text",
         key: "url",
@@ -72,6 +73,7 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
         name: "Largest file to send",
         desc: "In megabytes. A new file above this is not sent. It is written into .gitignore, and you are told. A file of the repository that was left out for its size comes once this lets it in.",
         min: 1,
+        only: "phone",
       },
       {
         type: "toggle",
@@ -107,6 +109,12 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
 ];
 
 const ROWS = GROUPS.flatMap((group) => group.rows);
+
+/** The groups as this device shows them. */
+function shownGroups(): typeof GROUPS {
+  const here = Platform.isDesktopApp ? "computer" : "phone";
+  return GROUPS.map(({ heading, rows }) => ({ heading, rows: rows.filter(({ only }) => only === undefined || only === here) }));
+}
 
 export class SettingsTab extends PluginSettingTab {
   private readonly plugin: PiecemealGitPlugin;
@@ -153,7 +161,7 @@ export class SettingsTab extends PluginSettingTab {
 
   /** What the rows are made from, apart from the settings */
   private known(): string {
-    return JSON.stringify([this.plugin.git, this.gitMayWrite]);
+    return JSON.stringify([this.plugin.git, this.plugin.program?.version, this.gitMayWrite]);
   }
 
   override hide(): void {
@@ -173,12 +181,36 @@ export class SettingsTab extends PluginSettingTab {
   /** True while no token is needed: git on this computer may write to the repository, and it is the one that is synced with. */
   private withoutToken(): boolean {
     const { config, used, git } = this.plugin;
-    return this.gitMayWrite && config.tokenSecret === "" && used.url === gitAddress(git);
+    return this.gitMayWrite && config.tokenSecret === "" && sameAddress(used.url, gitAddress(git));
+  }
+
+  /** Says which of the two ways to sync is taken on this computer, and why. */
+  private wayText(): string {
+    const { plugin } = this;
+    const { git, program } = plugin;
+    if (plugin.byGit) {
+      return `With git ${program?.version.join(".") ?? ""} on this computer, in the git repository that this vault is, on its branch${git?.branch === undefined ? "" : ` ${git.branch}`}. What you do with git and what the plugin does are one history, and git has nothing left to say after a sync.`;
+    }
+    const why =
+      git === null
+        ? "This vault is not a git repository"
+        : git.address === undefined
+          ? "The git repository that this vault is follows no other one"
+          : program === null
+            ? "This vault is a git repository, but there is no git on this computer, or one older than 2.25"
+            : "The address below is not the one of the git repository that this vault is";
+    return `By the plugin itself, as on a phone. ${why}.${git === null ? "" : " Its git does not learn of what is synced: to git, what comes looks like changes of yours."}`;
   }
 
   /** What is said under a row, with where its value comes from if that is git. */
   private descOf(row: Row): string | undefined {
     const { config, used, git } = this.plugin;
+    if (row.key === "way") {
+      return this.wayText();
+    }
+    if (row.key === "trimNotes" && this.plugin.byGit) {
+      return `${row.desc ?? ""} Not used on this computer: git does the sync here, and sends every file as it is.`;
+    }
     if (row.type === "secret" && this.gitMayWrite) {
       const way = sshAddress(git?.address ?? "") !== null ? "with its key for SSH" : "with the login that it keeps";
       return `Not needed. Git on this computer reaches its repository ${way}, and so does this plugin. A token is for another address.`;
@@ -189,24 +221,24 @@ export class SettingsTab extends PluginSettingTab {
     return row.desc;
   }
 
-  /** Draws the row that checks the address and what opens it. */
+  /** Draws the row that says how the vault is synced, or the one that checks the address and what opens it. */
   private drawCheck(row: Row, setting: Setting): void {
     const { plugin } = this;
     setting.setName(row.name);
-    setting.setDesc(row.desc ?? "");
+    setting.setDesc(this.descOf(row) ?? "");
+    if (row.key === "way") {
+      return;
+    }
     setting.addButton((button) =>
       button.setButtonText("Check").onClick(async () => {
-        if (plugin.used.url === "") {
+        if (!plugin.hasRepository) {
           setting.setDesc("Give the address of the repository first.");
           return;
         }
         button.setDisabled(true);
         setting.setDesc("Asking the server…");
         try {
-          const { http, remote } = plugin.connection();
-          const refs = await lsRefs(http, remote);
-          const names = [...refs.heads.keys()].map((name) => name.slice("refs/heads/".length));
-          const opens = refs.head?.slice("refs/heads/".length);
+          const { names, opensWith: opens } = await plugin.branches();
           setting.setDesc(
             names.length === 0
               ? "It works. The repository is empty: the first sync sends this vault to it."
@@ -251,7 +283,7 @@ export class SettingsTab extends PluginSettingTab {
    */
   override getSettingDefinitions(): SettingDefinitionItem[] {
     this.drawnWith = this.known();
-    return GROUPS.map((group) => ({ type: "group", heading: group.heading, items: group.rows.map((row) => this.definition(row)) }));
+    return shownGroups().map((group) => ({ type: "group", heading: group.heading, items: group.rows.map((row) => this.definition(row)) }));
   }
 
   override getControlValue(key: string): unknown {
@@ -297,7 +329,7 @@ export class SettingsTab extends PluginSettingTab {
     const settings = this.plugin.used;
     containerEl.empty();
     this.drawnWith = this.known();
-    for (const group of GROUPS) {
+    for (const group of shownGroups()) {
       new Setting(containerEl).setName(group.heading).setHeading();
       for (const row of group.rows) {
         const setting = new Setting(containerEl).setName(row.name).setDesc(this.descOf(row) ?? "");

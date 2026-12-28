@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { QUIET_GIT } from "../../tests/env.ts";
 import { NodeFs, nodeHttp } from "../../tests/node.ts";
 import { TestServer } from "../../tests/server.ts";
 import { runner } from "../platform/run.ts";
@@ -17,14 +18,13 @@ describe("the way of git on a computer", () => {
   let ssh = "";
   let run: Run;
   const never: Http = () => Promise.reject(new Error("nothing goes over HTTP"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
   before(async () => {
     await server.start();
     const file = path.join(server.root, "ssh.sh");
     writeFileSync(file, 'for last; do :; done\nPATH="$(git --exec-path):$PATH" exec sh -c "$last"\n');
     ssh = `sh '${file}'`;
-    run = runner(spawn, server.root, env, process.platform);
+    run = runner(spawn, server.root, QUIET_GIT, process.platform);
   });
   after(async () => {
     await server.stop();
@@ -84,7 +84,7 @@ describe("the way of git on a computer", () => {
       child.on("close", () => process.exit(0));`,
     );
     const address = `git@host.example:${path.join(server.root, "hasty.git")}`;
-    const http = ownHttp({ address, sshCommand: `'${process.execPath}' '${file}'` }, never, run);
+    const http = ownHttp({ address, sshCommand: `"${process.execPath}" "${file}"` }, never, run);
     assert.equal((await lsRefs(http, { url: address })).heads.size, 1);
     mkdirSync(path.join(server.root, "hasty vault"));
     writeFileSync(path.join(server.root, "hasty vault", "b.md"), "b\n");
@@ -115,7 +115,7 @@ describe("the way of git on a computer", () => {
       server.git(".", "init", "-q", "kept");
       const cwd = path.join(server.root, "kept");
       let asked = 0;
-      const inKept = runner(spawn, cwd, env, process.platform);
+      const inKept = runner(spawn, cwd, QUIET_GIT, process.platform);
       const counted: Run = (program) => {
         asked++;
         return inKept(program);

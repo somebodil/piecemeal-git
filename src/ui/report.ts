@@ -153,7 +153,7 @@ export class Report {
         .setButtonText("Compare")
         .setCta()
         .onClick(() => {
-          plugin.openConflict(conflict);
+          void plugin.openConflict(conflict);
         });
       new ButtonComponent(choice).setButtonText("Keep the repository's").onClick(async () => {
         await plugin.settle(conflict.path, "theirs");
@@ -259,7 +259,7 @@ export class Report {
       item.createSpan({ text: change.kind, cls: `piecemeal-git-kind piecemeal-git-kind-${change.kind}` });
       const link = item.createEl("a", { text: change.path, cls: "piecemeal-git-path" });
       link.addEventListener("click", () => {
-        plugin.openDiff(change);
+        void plugin.openDiff(change);
       });
     }
     if (changes.length > 300) {
@@ -295,7 +295,7 @@ export class Report {
     const { last } = plugin;
     const state = el.createDiv({ cls: "piecemeal-git-state" });
     this.agoEl = null;
-    if (plugin.used.url === "") {
+    if (!plugin.hasRepository) {
       state.setText("No repository yet. Give its address in the settings.");
     } else if (last === null) {
       state.setText("Not synced yet.");
@@ -313,7 +313,7 @@ export class Report {
     new ButtonComponent(top)
       .setButtonText(plugin.running ? "Syncing…" : "Sync now")
       .setCta()
-      .setDisabled(plugin.running || plugin.used.url === "")
+      .setDisabled(plugin.running || !plugin.hasRepository)
       .onClick(() => {
         // The plugin draws every report anew when a sync starts and when it ends
         void plugin.sync();
@@ -393,6 +393,8 @@ export class Report {
         "The settings say to drop what this device changes. They hold the version of the repository again, or went where the repository has none. What they held went where Obsidian puts files that you delete.",
       );
       this.section("Too large to send", [...result.tooLargeIgnored, ...result.tooLargeChanged], "Above the largest size of the settings. They stay in this vault.");
+      this.section("Not sent for their size", result.refused, result.refusedWhy ?? "More than Obsidian can hold at once. They stay in this vault as they are.");
+      this.section("Junctions", result.junctions, "Git takes one for a folder, so neither it nor what it leads to is synced. A symbolic link in its place is synced as a link.");
       this.section("Left out of this vault", [...result.tooLargeThere, ...result.sameName], "Too large to get on this device, or named like another file but for capital letters. They stay in the repository as they are. A file of that name that this vault holds stays as it is too.");
       this.section("Left for the next sync", result.busy, "Changed while the sync ran, or could not be written.");
       if (el.childElementCount === before) {

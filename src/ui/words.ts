@@ -33,6 +33,9 @@ export function ago(then: number, now = Date.now()): string {
 }
 
 export function progressText(progress: Progress): string {
+  if (progress.step === "getting") {
+    return `Syncing… getting what is new, ${progress.done}%`;
+  }
   if (progress.step === "sending" && progress.total > 0) {
     return `Syncing… sending ${files(progress.total)}, ${progress.done} done`;
   }
@@ -74,6 +77,9 @@ export function notes(result: SyncResult): string[] {
   if (result.dropped.length > 0) {
     lines.push(`Changes of this device, dropped as the settings say: ${list(result.dropped)}. What they held went where Obsidian puts files that you delete.`);
   }
+  if (result.junctions.length > 0) {
+    lines.push(`Not synced, since ${result.junctions.length === 1 ? "it leads" : "they lead"} out of this vault: ${list(result.junctions)}. Git takes a junction for a folder. A symbolic link is synced as a link.`);
+  }
   return lines;
 }
 
@@ -110,6 +116,14 @@ export function concerns(result: SyncResult): string[] {
   if (result.tooLargeThere.length > 0) {
     lines.push(`Too large to get on this device: ${list(result.tooLargeThere)}. The repository keeps its version, and this vault is left without it.`);
   }
+  if (result.refused.length > 0) {
+    const what = `Not sent for ${result.refused.length === 1 ? "its" : "their"} size: ${list(result.refused)}. ${result.refused.length === 1 ? "It stays" : "They stay"} in this vault as before, and everything else is synced.`;
+    lines.push(
+      result.refusedWhy === undefined
+        ? `${what} It is more than Obsidian can hold at once. In a vault that is a git repository, on a computer with git, a file of any size goes.`
+        : `${what} ${result.refusedWhy}`,
+    );
+  }
   if (result.sameName.length > 0) {
     lines.push(
       `Named like another file but for capital letters, which this device cannot tell apart, and left out of the vault: ${list(result.sameName)}.`,
@@ -133,12 +147,21 @@ export function explain(error: unknown): string {
     }
     return message;
   }
+  if (/Authentication failed|could not read (?:Username|Password)|terminal prompts disabled|Permission denied \(|Host key verification failed|returned error: 40[13]/i.test(message)) {
+    return `Git could not sign in to the server. Sign in once in a terminal, in the folder of this vault (git fetch, git push), or give a token in the settings. (${message})`;
+  }
+  if (/ENOSPC|No space left on device/i.test(message)) {
+    return `The disk is full. Nothing is lost: make room on it, and sync again. (${message})`;
+  }
+  if (/detected dubious ownership/i.test(message)) {
+    return `The folder of this vault belongs to another user of this computer, so git does not work in it until you say that it may. (${message})`;
+  }
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return "This device is not connected to a network.";
   }
   // What the apps say when no answer came: each of them in words of its own
   if (
-    /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_INTERNET|ERR_NETWORK|ERR_ADDRESS|ERR_TIMED_OUT|Failed to fetch|Load failed|timed out|Request Failed|ConnectException|UnknownHostException|SocketTimeoutException|Unable to resolve host|NSURLErrorDomain|could not connect/i.test(
+    /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_INTERNET|ERR_NETWORK|ERR_ADDRESS|ERR_TIMED_OUT|Failed to fetch|Load failed|timed out|Request Failed|ConnectException|UnknownHostException|SocketTimeoutException|Unable to resolve host|NSURLErrorDomain|could not connect|Could not resolve host|Couldn't connect|Connection (?:refused|reset|closed)|Network is unreachable|said nothing for minutes/i.test(
       message,
     )
   ) {
@@ -168,6 +191,15 @@ export function gitAddress(git: GitSettings | null): string {
   return sshAddress(address) === null ? "" : address;
 }
 
+/** True for two addresses of one repository, as a host takes them: with a name before the host or without, and with ".git" at the end or without. */
+export function sameAddress(a: string, b: string): boolean {
+  const plain = (address: string): string => {
+    const [, host = "", path = address] = /^https?:\/\/(?:[^/@]*@)?([^/]*)(.*)$/.exec(address) ?? [];
+    return host.toLowerCase() + path.replace(/\/+$/, "").replace(/\.git$/, "");
+  };
+  return plain(a) === plain(b);
+}
+
 /** The settings that count: what a person gave, and what git says where nothing was given. */
 export function withGit(given: Settings, git: GitSettings | null): Settings {
   const own = gitAddress(git);
@@ -176,7 +208,7 @@ export function withGit(given: Settings, git: GitSettings | null): Settings {
     ...given,
     url,
     // The branch is one of the repository that git works with, and says nothing about another
-    branch: given.branch || (url === own ? (git?.branch ?? "") : ""),
+    branch: given.branch || (sameAddress(url, own) ? (git?.branch ?? "") : ""),
     authorName: given.authorName || (git?.authorName ?? ""),
     authorEmail: given.authorEmail || (git?.authorEmail ?? ""),
   };
@@ -184,6 +216,14 @@ export function withGit(given: Settings, git: GitSettings | null): Settings {
 
 /** True for a sync that a person should see before it does anything. */
 export function worthAsking(plan: Plan): boolean {
+  // Someone picked with git what the next commit is to hold, and the sync would send the rest too
+  if ((plan.staged ?? []).length > 0) {
+    return true;
+  }
+  // What a link leads to is not sent any more: a person is to know before the other devices lose it
+  if (plan.links.length > 0) {
+    return true;
+  }
   // A vault with notes meets a repository with files for the first time, or holds files that give way to it
   if (plan.first && ((plan.take > 0 && plan.send > 0) || plan.replace.length + plan.drop.length > 0)) {
     return true;

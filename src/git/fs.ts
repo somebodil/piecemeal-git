@@ -39,17 +39,28 @@ export interface Fs {
   isDir(path: string): Promise<boolean>;
   /**
    * The names in a folder, spelled as the folder has them. Empty if there is
-   * no such folder. Where `readLink` is there, a link is among the files,
+   * no such folder. Where there are `links`, a link is among the files,
    * whatever it points to.
    */
   list(dir: string): Promise<{ files: string[]; dirs: string[] }>;
   /**
-   * Where a link points, or null if the path is not a link. Only on files
-   * that can hold links and tell them from files: a phone cannot.
+   * The links of the vault, or null where there are none, or none that can be
+   * told from files, as on a phone. Not optional: whoever has files says so.
+   *
+   * With them nothing here goes where a link points. A link is no file and no
+   * folder: `read` has nothing for one, `write` takes its place, and what has
+   * a link further up in its path is not there, and cannot be written.
    */
-  readLink?(path: string): Promise<string | null>;
-  /** Makes a link, in place of a file or a link that has the name. Only where `readLink` is. */
-  writeLink?(path: string, target: string): Promise<void>;
+  readonly links: Links | null;
+}
+
+export interface Links {
+  /** Where a link points, with forward slashes, or null if the path is no link. */
+  read(path: string): Promise<string | null>;
+  /** Makes a link, in place of a file or a link that has the name. */
+  make(path: string, target: string): Promise<void>;
+  /** False where links cannot be made, as on Windows for most people. A link of the repository is a file there that holds where it points. */
+  canMake(): Promise<boolean>;
 }
 
 /** How often a file is written before the sync gives up on it */
@@ -71,8 +82,7 @@ export class VerifiedFs implements Fs {
   private written: { path: string; stat: FileStat } | null = null;
   /** How many writes had to be done again */
   rewritten = 0;
-  readLink?: (path: string) => Promise<string | null>;
-  writeLink?: (path: string, target: string) => Promise<void>;
+  readonly links: Links | null;
   discard?: (path: string) => Promise<void>;
   quickStat?: (path: string) => Promise<FileStat | null> | FileStat | null;
 
@@ -87,13 +97,18 @@ export class VerifiedFs implements Fs {
         return inner.discard!(path);
       };
     }
-    if (inner.readLink !== undefined && inner.writeLink !== undefined) {
-      this.readLink = (path) => inner.readLink!(path);
-      this.writeLink = (path, target) => {
-        this.written = null;
-        return inner.writeLink!(path, target);
-      };
-    }
+    const { links } = inner;
+    this.links =
+      links === null
+        ? null
+        : {
+            read: (path) => links.read(path),
+            canMake: () => links.canMake(),
+            make: (path, target) => {
+              this.written = null;
+              return links.make(path, target);
+            },
+          };
   }
 
   async write(path: string, data: Uint8Array): Promise<void> {

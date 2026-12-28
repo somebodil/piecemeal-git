@@ -1,4 +1,4 @@
-export interface HttpRequest {
+interface HttpRequest {
   url: string;
   method: "GET" | "POST";
   headers: Record<string, string>;

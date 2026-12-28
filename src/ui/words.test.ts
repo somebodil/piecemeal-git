@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { type GitSettings } from "../git/config.ts";
 import { RemoteError } from "../git/protocol.ts";
-import { type Plan, type SyncResult } from "../git/sync.ts";
+import { emptyResult, type Plan, type SyncResult } from "../git/sync.ts";
 import { DEFAULTS, type Settings } from "./stored.ts";
-import { ago, concerns, explain, files, gitAddress, headline, httpsAddress, list, notes, progressText, restart, withGit, worthAsking } from "./words.ts";
+import { ago, concerns, explain, files, gitAddress, headline, httpsAddress, list, notes, progressText, restart, sameAddress, withGit, worthAsking } from "./words.ts";
 
 describe("the words of the plugin", () => {
   it("says how long ago a sync was", () => {
@@ -59,7 +59,7 @@ describe("the words of the plugin", () => {
   });
 
   it("asks before a first sync of two sides that both hold files, and before many files go", () => {
-    const plan = (over: Partial<Plan>): Plan => ({ first: false, tracked: 100, take: 0, send: 0, removeHere: [], removeThere: [], replace: [], drop: [], bothChanged: [], ...over });
+    const plan = (over: Partial<Plan>): Plan => ({ first: false, tracked: 100, take: 0, send: 0, removeHere: [], removeThere: [], replace: [], drop: [], bothChanged: [], links: [], ...over });
     const paths = (n: number): string[] => Array.from({ length: n }, (_, i) => `note ${i}.md`);
     assert.equal(worthAsking(plan({ first: true, take: 300 })), false);
     assert.equal(worthAsking(plan({ first: true, send: 300 })), false);
@@ -76,25 +76,7 @@ describe("the words of the plugin", () => {
   });
 
   it("says that the sync waits for the files that both sides changed, and when Obsidian has to start again", () => {
-    const result = (over: Partial<SyncResult>): SyncResult => ({
-      commit: null,
-      downloaded: [],
-      uploaded: [],
-      deletedHere: [],
-      deletedThere: [],
-      merged: [],
-      conflicts: [],
-      replaced: [],
-      clashes: [],
-      tooLargeIgnored: [],
-      tooLargeChanged: [],
-      tooLargeThere: [],
-      sameName: [],
-      busy: [],
-      dropped: [],
-      versions: new Map(),
-      ...over,
-    });
+    const result = (over: Partial<SyncResult>): SyncResult => ({ ...emptyResult(), ...over });
     const waiting = result({ conflicts: ["a.md", "dir/b.png"] });
     assert.equal(headline(waiting), "Stopped: 2 files changed on both sides.");
     assert.deepEqual(concerns(waiting), [
@@ -121,5 +103,27 @@ describe("the words of the plugin", () => {
     const unread = (path: string): boolean => !path.startsWith(".obsidian/plugins/x/");
     assert.deepEqual(restart(result({ downloaded: [".obsidian/plugins/x/data.json"], deletedHere: [".obsidian/plugins/x/old.js"] }), ".obsidian", unread), []);
     assert.equal(restart(result({ downloaded: [".obsidian/plugins/x/data.json"], merged: [".obsidian/plugins/y/data.json"] }), ".obsidian", unread).length, 1);
+  });
+
+  it("takes two spellings of an address for one repository", () => {
+    assert.equal(sameAddress("https://github.com/you/vault.git", "https://name@GitHub.com/you/vault/"), true);
+    assert.equal(sameAddress("https://github.com/you/vault", "https://github.com/you/other"), false);
+    assert.equal(sameAddress("https://github.com/you/vault", "https://github.com/You/vault"), false);
+    assert.equal(sameAddress("work:you/vault.git", "work:you/vault"), true);
+    assert.equal(withGit({ ...DEFAULTS, url: "https://github.com/you/vault" }, { address: "git@github.com:you/vault.git", branch: "notes" }).branch, "notes");
+  });
+
+  it("asks where a part of the changes is staged, and tells how much has come", () => {
+    const plan: Plan = { first: false, tracked: 9, take: 0, send: 1, removeHere: [], removeThere: [], replace: [], drop: [], bothChanged: [], links: [] };
+    assert.equal(worthAsking(plan), false);
+    assert.equal(worthAsking({ ...plan, staged: ["a.md"] }), true);
+    assert.equal(progressText({ step: "getting", done: 42, total: 100 }), "Syncing… getting what is new, 42%");
+  });
+
+  it("says what to do where git cannot sign in", () => {
+    for (const said of ["fatal: could not read Username for 'https://x': terminal prompts disabled", "git@github.com: Permission denied (publickey).", "Host key verification failed."]) {
+      assert.match(explain(new Error(said)), /^Git could not sign in/);
+    }
+    assert.match(explain(new Error("fatal: unable to access 'https://x/': Could not resolve host: x")), /^The server could not be reached/);
   });
 });

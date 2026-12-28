@@ -1,3 +1,7 @@
+import { decode, encode } from "./bytes.ts";
+import { type Fs } from "./fs.ts";
+import { merge3 } from "./merge.ts";
+
 export const BLOCK_START = "# >>> Piecemeal Git: too large to send from this device";
 export const BLOCK_END = "# <<< Piecemeal Git";
 
@@ -179,24 +183,114 @@ export function escapePattern(path: string): string {
   return `/${escaped}`;
 }
 
+/** The path that a line of `escapePattern` stands for, or null for any other line. */
+function pathOf(line: string): string | null {
+  const path = line.slice(1).replace(/\\(.)/g, "$1");
+  return escapePattern(path) === line ? path : null;
+}
+
+/** Where the lines of the part of `.gitignore` are that the plugin keeps, without the two that mark it. Null if there is no such part. */
+function blockOf(lines: string[]): { start: number; end: number } | null {
+  const start = lines.indexOf(BLOCK_START);
+  const end = start < 0 ? -1 : lines.indexOf(BLOCK_END, start);
+  return end < 0 ? null : { start: start + 1, end };
+}
+
 /**
  * Adds paths to the part of `.gitignore` that the plugin keeps. The rest of
  * the file is left as it is, and so is what the part holds already.
  */
 export function addToBlock(gitignore: string, paths: string[]): string {
   const lines = gitignore === "" ? [] : gitignore.replace(/\n$/, "").split("\n");
-  let start = lines.indexOf(BLOCK_START);
-  let end = start < 0 ? -1 : lines.indexOf(BLOCK_END, start);
-  if (start < 0 || end < 0) {
+  let block = blockOf(lines);
+  if (block === null) {
     if (lines.length > 0 && lines[lines.length - 1] !== "") {
       lines.push("");
     }
-    start = lines.length;
     lines.push(BLOCK_START, BLOCK_END);
-    end = start + 1;
+    block = { start: lines.length - 1, end: lines.length - 1 };
   }
-  const have = new Set(lines.slice(start + 1, end));
+  const have = new Set(lines.slice(block.start, block.end));
   const added = paths.map(escapePattern).filter((line) => !have.has(line));
-  lines.splice(end, 0, ...added);
+  lines.splice(block.end, 0, ...added);
   return `${lines.join("\n")}\n`;
+}
+
+/** The paths in the part of `.gitignore` that the plugin keeps. */
+export function blockPaths(gitignore: string): string[] {
+  const lines = gitignore.split("\n");
+  const block = blockOf(lines);
+  return block === null ? [] : lines.slice(block.start, block.end).flatMap((line) => pathOf(line) ?? []);
+}
+
+/** Takes paths out of the part of `.gitignore` that the plugin keeps, and the part itself once it holds nothing. */
+export function takeFromBlock(gitignore: string, paths: string[]): string {
+  const lines = gitignore.split("\n");
+  const block = blockOf(lines);
+  if (block === null) {
+    return gitignore;
+  }
+  const out = new Set(paths.map(escapePattern));
+  const left = lines.slice(block.start, block.end).filter((line) => !out.has(line));
+  if (left.length > 0) {
+    lines.splice(block.start, block.end - block.start, ...left);
+  } else {
+    // With the blank line that was put before it
+    const from = block.start - 1;
+    const blank = from > 0 && lines[from - 1] === "" ? 1 : 0;
+    lines.splice(from - blank, block.end + 1 - from + blank);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Puts together what two sides made of a `.gitignore` where they meet in the
+ * part that the plugin keeps, as they do when one device adds a file to it
+ * and another takes one out. Null if the rest of it cannot be put together.
+ */
+export function mergeIgnore(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): Uint8Array | null {
+  const kept: Set<string>[] = [];
+  // The part is the same on all three, for the lines around it to be put together
+  const [b, o, t] = [base, ours, theirs].map((data) => {
+    const lines = decode(data).split("\n");
+    const block = blockOf(lines);
+    kept.push(new Set(block === null ? [] : lines.splice(block.start, block.end - block.start)));
+    return encode(lines.join("\n"));
+  });
+  const merged = merge3(b, o, t);
+  if (merged === null) {
+    return null;
+  }
+  const [was, mine, yours] = kept;
+  const body = [...new Set([...mine, ...yours])].filter((line) => !was.has(line) || (mine.has(line) && yours.has(line)));
+  const text = decode(merged);
+  if (body.length === 0) {
+    return encode(takeFromBlock(text, []));
+  }
+  // One side may have taken out the last of it, and the whole part with it
+  const lines = addToBlock(text, []).split("\n");
+  lines.splice(blockOf(lines)!.start, 0, ...body);
+  return encode(lines.join("\n"));
+}
+
+/**
+ * Takes files out of the part of the `.gitignore` of the vault that the
+ * plugin keeps, once they can go from this device: another one wrote them
+ * there, as too large for it.
+ * @param goes true for a file that is here and is not too large
+ * @returns how many files that were
+ */
+export async function takeOver(fs: Pick<Fs, "read" | "write">, goes: (path: string) => Promise<boolean>): Promise<number> {
+  const data = await fs.read(".gitignore");
+  const text = data === null ? "" : decode(data);
+  const over: string[] = [];
+  for (const path of blockPaths(text)) {
+    if (await goes(path)) {
+      over.push(path);
+    }
+  }
+  if (over.length > 0) {
+    await fs.write(".gitignore", encode(takeFromBlock(text, over)));
+  }
+  return over.length;
 }

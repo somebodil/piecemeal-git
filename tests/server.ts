@@ -1,8 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { QUIET_GIT } from "./env.ts";
+
+/** True if the git that runs the tests is of this version of 2 or later. */
+export const isGit = (minor: number): boolean => Number(/ 2\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8" }))?.[1]) >= minor;
 
 /**
  * A git server on this machine: the `git http-backend` that comes with git,
@@ -43,12 +47,11 @@ export class TestServer {
       cwd: path.join(this.root, dir),
       encoding: "utf8",
       input: extra.input,
+      maxBuffer: 1024 * 1024 * 1024,
       // What git says beside its result is kept for the message of an error, not printed
       stdio: [extra.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: {
-        ...process.env,
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_SYSTEM: "/dev/null",
+        ...QUIET_GIT,
         GIT_AUTHOR_NAME: "Test",
         GIT_AUTHOR_EMAIL: "test@example.com",
         GIT_COMMITTER_NAME: "Test",
@@ -108,20 +111,48 @@ export class TestServer {
    * @param tellsSizes true for a server that tells the sizes of objects when asked, which git can but few hosts let it
    */
   createRepo(name: string, tellsSizes = false): string {
-    this.git(".", "init", "-q", "--bare", "-b", "main", `${name}.git`);
     const dir = `${name}.git`;
+    this.git(".", "init", "-q", "--bare", dir);
+    // Git before 2.28 is not told the name of the first branch when it makes a repository
+    this.git(dir, "symbolic-ref", "HEAD", "refs/heads/main");
+    // A git that was installed with samples of hooks, or without the folder
+    mkdirSync(path.join(this.root, dir, "hooks"), { recursive: true });
     if (tellsSizes) {
       this.git(dir, "config", "transfer.advertiseObjectInfo", "true");
     }
     this.git(dir, "config", "http.receivepack", "true");
+    this.git(dir, "config", "receive.autogc", "false");
     this.git(dir, "config", "uploadpack.allowFilter", "true");
     this.git(dir, "config", "uploadpack.allowAnySHA1InWant", "true");
     return `http://127.0.0.1:${this.port}/${name}.git`;
   }
 
+  /** Makes a repository turn away files above a size, in the words that GitHub has for it. */
+  limitFiles(name: string, bytes: number): void {
+    const hook = `#!/bin/sh
+while read old new ref; do
+  case "$old" in *[!0]*) range="$old..$new" ;; *) range="$new" ;; esac
+  git rev-list --objects "$range" | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' | {
+    bad=0
+    while read type size name; do
+      if [ "$type" = blob ] && [ "$size" -gt ${bytes} ]; then
+        echo "error: File $name is $size bytes; this exceeds GitHub's file size limit of ${bytes} bytes" >&2
+        bad=1
+      elif [ "$type" = blob ] && [ "$size" -gt ${Math.floor(bytes / 2)} ]; then
+        echo "warning: File $name is $size bytes; this is larger than GitHub's recommended maximum file size of ${Math.floor(bytes / 2)} bytes" >&2
+      fi
+    done
+    if [ $bad = 1 ]; then echo "error: GH001: Large files detected. You may want to try Git Large File Storage." >&2; fi
+    exit $bad
+  } || exit 1
+done
+`;
+    writeFileSync(path.join(this.root, `${name}.git`, "hooks", "pre-receive"), hook, { mode: 0o755 });
+  }
+
   /** Clones a repository of the server with the real git, to act as a computer. */
-  cloneWithGit(name: string, into: string): void {
-    this.git(".", "clone", "-q", path.join(this.root, `${name}.git`), into);
+  cloneWithGit(name: string, into: string, ...more: string[]): void {
+    this.git(".", "clone", "-q", ...more, path.join(this.root, `${name}.git`), into);
   }
 
   /** @param host "0.0.0.0" to let other devices of the network in, such as a phone */
@@ -141,8 +172,7 @@ export class TestServer {
         }
         const child = spawn("git", ["http-backend"], {
           env: {
-            ...process.env,
-            GIT_CONFIG_GLOBAL: "/dev/null",
+            ...QUIET_GIT,
             GIT_PROJECT_ROOT: this.root,
             GIT_HTTP_EXPORT_ALL: "1",
             REQUEST_METHOD: request.method ?? "GET",
@@ -175,6 +205,8 @@ export class TestServer {
           response.statusCode = status;
           response.end(payload);
         });
+        // One that turns away what it is sent does not read all of it
+        child.stdin.on("error", () => undefined);
         child.stdin.end(body);
       });
     });

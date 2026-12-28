@@ -2,6 +2,10 @@ import { concat, decode, encode } from "./bytes.ts";
 import { type Http, type HttpResponse } from "./http.ts";
 import { DELIM, FLUSH, lineText, pkt, readPkts } from "./pktline.ts";
 
+/**
+ * Said with every request. That the ids are SHA-1 is not: it is what a server
+ * takes for granted, and git before 2.28 turns away a request that says so.
+ */
 const AGENT = "agent=piecemeal-git/0.1";
 export const ZERO_OID = "0".repeat(40);
 
@@ -139,7 +143,6 @@ export async function objectSizes(http: Http, remote: Remote, oids: string[]): P
     const body = await uploadPack(http, remote, [
       pkt("command=object-info\n"),
       pkt(`${AGENT}\n`),
-      pkt("object-format=sha1\n"),
       DELIM,
       pkt("size\n"),
       ...oids.slice(start, start + SIZES_PER_REQUEST).map((oid) => pkt(`oid ${oid}\n`)),
@@ -178,7 +181,6 @@ export async function lsRefs(http: Http, remote: Remote): Promise<Refs> {
   const body = await uploadPack(http, remote, [
     pkt("command=ls-refs\n"),
     pkt(`${AGENT}\n`),
-    pkt("object-format=sha1\n"),
     DELIM,
     pkt("symrefs\n"),
     pkt("ref-prefix HEAD\n"),
@@ -236,7 +238,6 @@ export async function fetchPack(
   const lines = [
     pkt("command=fetch\n"),
     pkt(`${AGENT}\n`),
-    pkt("object-format=sha1\n"),
     DELIM,
     pkt("no-progress\n"),
     pkt("ofs-delta\n"),
@@ -370,7 +371,8 @@ export function pushReport(body: Uint8Array): { report: Uint8Array; said: string
     }
   }
   const lines = said
-    .split(/[\r\n]+/)
+    // GitHub also puts a zero byte into it
+    .split(/\p{Cc}+/u)
     .map((line) => line.trim())
     .filter((line) => line !== "");
   return { report: concat(report), said: lines.join(" ") };

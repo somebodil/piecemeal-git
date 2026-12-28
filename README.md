@@ -1,18 +1,19 @@
 # piecemeal-git
 
-An [Obsidian](https://obsidian.md) plugin that syncs a vault with a git repository, built to work on a phone.
+An [Obsidian](https://obsidian.md) plugin that syncs a vault with a git repository, on a computer and on a phone.
 
-It speaks the git protocol itself and needs no git program, on a phone or on a computer. What sets it apart is that it never holds more than a few megabytes at a time:
+- **On a computer whose vault is a git repository**, it lets git do the work, in that repository: it fetches, puts both sides together, commits and pushes. What you do with git and what the plugin does are one history, and git has nothing left to say after a sync.
+- **On a phone, and on a computer without git**, it speaks the git protocol itself and needs no git program. On a phone it never holds more than a few megabytes at a time: it asks for the commits and the folders first, and then for the contents of the files in small batches. It keeps no second copy of the files. The vault is the copy.
 
-- It first asks for the commits and the folders only, and then for the contents of the files in small batches.
-- It keeps no second copy of the files. The vault is the copy.
-- A file that is too large to send from the device is not sent. The plugin writes it into `.gitignore` and tells you.
+The first row of the settings says which of the two ways is taken on a computer, and why.
 
 ## Installing
 
 In Obsidian, open the settings, go to "Community plugins", look for "piecemeal-git", install it and turn it on. Then give it the address of a repository and a token, as told under "Trying it" below. On a computer where git works with the vault already, there is nothing to give: see there too.
 
-Try it on a copy of a vault first. It has run on an emulated phone, and on a device that a person holds in a hand only once: the first sync of a tablet.
+Try it on a copy of a vault first.
+
+**Coming from 0.12.1 or before:** those versions followed symbolic links on a computer. See "Links" below for what may have gone to your repository, and look through it. Bring all your devices to the new version.
 
 ## What it sends, and where
 
@@ -24,37 +25,46 @@ Try it on a copy of a vault first. It has run on an emulated phone, and on a dev
 - Up to 0.1.4 they were in the file `data.json` of the plugin, which a sync wrote every time. From 0.1.5 to 0.5.0 a device took its settings from that file once. Since 0.6.0 the file is not read: a device that goes from 0.1.4 or before to 0.6.0 or later at once is given the address and the token again.
 - It counts nothing and reports nothing to anyone.
 - On a computer it reads files outside of the vault: the settings of git in your home folder, the files that they name, and, where the vault is a worktree or a submodule, those of the repository that it is of. It does so when Obsidian opens the vault, when you open the settings of the plugin, and at each sync. It only reads them.
-- On a computer, and only where no token is given and the repository is the one that git works with, it runs programs: `ssh`, or what `core.sshCommand` names, for an address for SSH, and `git credential fill` for one over HTTPS, which tells the login that git keeps. The login goes to the server of the repository and is written nowhere. When you open the settings, the server is asked in this way whether you may write to the repository.
+- On a computer it runs programs: `git`, where it is there, and what git runs (`ssh`, the hooks of the repository, a program that signs commits). Where it syncs by itself and no token is given, it runs `ssh`, or what `core.sshCommand` names, for an address for SSH, and `git credential fill` for one over HTTPS, which tells the login that git keeps. The login goes to the server of the repository and is written nowhere. A token that you give goes to git through its environment, and never stands on a command line or in a file.
 
 ## State
 
-The sync works from a terminal, inside the desktop app of Obsidian, and inside the mobile app on an emulated Android phone and tablet. On a device that one holds in a hand it has run once, on an Android tablet, and not on an iPhone or iPad.
+What the automated tests do: they sync folders with `git http-backend` in every way that is told below, and ask git about the result (`git fsck`, a clone, `git status`). Syncs are stopped by force after each step and at random moments, connections are cut, and other programs change the vault and the repository while a sync runs. (A disk that is full was tried by hand: nothing was lost, and the sync went on once there was room.) `tests/soak.ts` lets two computers with git, one without, a phone and a person at a terminal change one repository at random, for as long as one likes: no line that anybody wrote may be missing afterwards, and no file outside of the vaults may be read into it or changed.
 
-What has been checked, and how:
+Where it has run:
 
-- The tests sync a folder with `git http-backend`, and then ask git about the result: `git fsck`, a clone that plays the computer, the sizes of the responses.
-- What puts two texts together is held against `git merge-file` on texts that are made and changed at random. In 8000 of them it never gave another text than git. In one it put together what git left to a person: both sides had given the last line its missing end.
-- A real vault with a file far above the largest size of the settings came from a private repository on GitHub. No response was above 7.6 MB, and every file had the id that git gives it.
-- Inside the desktop app of Obsidian 1.12.7, the plugin synced a vault with the git server that comes with git, both ways: a first sync into an empty repository, changes of both sides, a file that both changed, removals, a file too large to send, a name that is a file on one side and a folder on the other, and a sync that started by itself. A clone made by git had the same files each time, and `git fsck` had nothing to say.
-- Also inside Obsidian, a public and a private repository on GitHub came into a folder without anything being sent, and in both one file came in ranges of bytes. Every file was as the repository has it.
-- Inside the mobile app of Obsidian 1.15.1, on an emulated phone and an emulated tablet with Android 17, the plugin synced a vault with the git server that comes with git: a first sync, changes of both sides, a file that both changed, removals, binary files of several megabytes each way, a name that is a file on one side and a folder on the other, a sync when the app starts, and a sync without a network. After every step a clone made by git had the same files as the device, and `git fsck` had nothing to say.
-- On the emulated phone again, with what came later. A text that both sides changed was put together. One that both changed in the same lines got its copy, as up to 0.7.1, and so did an image. A server that asks for a name and a password turned the plugin away without them and with a wrong password, and let it in with the right one, kept in the secret storage of Obsidian. A sync that the timer started took a change of the computer. A server that tells sizes was asked for them, and a file of 3 MB stayed out under a limit of 1 MB. A link came as a file that holds where it points, and went back as a link after another place was written into it. From GitHub, a public repository of 324 files came in 5.5 seconds, each as a clone made by git has it. A folder that got another name on the phone went to the remote in one small request, and a branch that the remote did not have was made from the one before, with a note that the other branch then did not get. A private repository on GitHub, with a token, was not tried there.
-- That run showed that the app on Android loses a write now and then: it says that a file is written, and the file is there and empty. In 45 syncs this happened to 3 files. Since then every write is looked at afterwards, as told below.
-- On an Android tablet that a person holds in a hand, a real vault came from a private repository on GitHub in a first sync, with a token, and one file of it in ranges of bytes. Every file had the id that git gives it. That sync also showed what a first sync did wrong then: the settings that Obsidian had made for the new vault stayed and went to the repository, and so did a file that the `.gitignore` of the repository leaves out. Since then the repository is right at a first sync, as told below.
-- On the emulated tablet again, with what came after the sync of the real one: a new vault, with the settings that Obsidian 1.15.1 makes for it, met a repository that holds settings and notes. The dialog named the files that give way. Afterwards the settings were those of the repository, there was no copy, what the `.gitignore` of the repository leaves out was not sent, and a note that gave way was in the trash of Obsidian. The notice stayed and told to open Obsidian again. Later a note that both sides changed in the same line had the version of the repository, with the one of the tablet beside it and in the repository, as up to 0.7.1, and both buttons of the list did what they say. A list of plugins that came without this plugin got it back, and the next sync sent it.
-- On the emulated tablet once more, and the panel on the emulated phone too, with what asks the vault a few things at once: forty rounds in which a computer and the tablet each changed, made, removed and renamed files and folders, changed the same lines and other lines of a note, and added binary files of several megabytes. After every round a clone made by git had the same files as the tablet, and `git fsck` had nothing to say. A write had to be done again as often as before. In a vault of some seven hundred files in a good hundred folders, with the git server on the same machine, a sync that found nothing to do took a quarter of a second, where it took 0.37 seconds before. One that sent a note took 0.38 seconds, where it took 0.83, and so did the sync after it. The first sync took its thirteen seconds as before: files are written one after the other.
-- On the emulated tablet, with the settings kept on the device: Obsidian was stopped and started again, and the settings, the token, how the last sync went and the place of the panel were as before. No file was written for them in forty syncs.
-- A vault that held a `.git` folder inside one of its folders, as a repository inside the vault leaves it, sent that folder with its files, and GitHub turned the commit away with one word. From a terminal, against a git server that checks what it gets, a copy of that vault showed why: no server takes a commit with that name in it. Such a folder is left out now wherever it is. On the emulated tablet, with a server that checks what it gets, a vault with such folders synced, and none of their files went. A server that turned a push away by a rule of its own had what it said shown in the notice, after three tries in five seconds.
-- On the emulated tablet, and the screens on the emulated phone, the comparisons: the list of what changed followed the vault and was empty after a sync, and what a file showed as changed was what `git diff` shows of the two versions. With two versions of a text of 2.8 MB that differ in two thousand places, the comparison opened in a fifth of a second, a choice for a change took a tenth of a millisecond, and what was chosen in three hundred places was saved in a fifth of a second, to the byte as chosen. A sync that found nothing to do took a quarter of a second, as before the list was there.
-- On the emulated tablet and phone, reverting: of eleven files that were changed, made and removed, the eight that were ticked were as at the last sync afterwards, to the byte, and the other three as they were. What the notes had held was in the trash of Obsidian. Without a network nothing was touched. Two hundred files were reverted in four seconds, with one request to the server.
-- On a Mac, from a terminal, through a file system that keeps names as an iPhone does: a vault of some hundred files, many of them with Korean names, came from the git server that comes with git. Every file had the id that git gives it, and a second sync sent nothing. Then both sides changed, added, removed and renamed files, and both changed one. A clone made by git had the same files, `git fsck` had nothing to say, and no name had reached the repository with its letters apart. How an iPhone keeps names was found by asking the file functions of Apple on the Mac, not on an iPhone.
-- Inside the desktop app of Obsidian 1.15.1 on a Mac, and inside its mobile app on an emulated Android tablet, with a plugin that keeps its settings in mind and writes them back whenever a folder goes or gets another name (Iconize): a computer moved a folder and changed the settings of that plugin to match, in one commit. Before, the sync removed the old folder first, the plugin wrote what it had read when it started over its settings, and the settings that came were left for the next sync. A folder that went on the device afterwards sent the old settings to the repository, and a copy of them followed. Now the plugin was off while the sync wrote, and came on again with what came: the settings were those of the repository, the plugin had them in mind and showed what they say, and the next sync sent nothing. A folder that went on the device afterwards took its own line out of the settings, and nothing else. No notice told to open Obsidian again. The two apps did the same, before and now.
-- That run showed that the desktop app of Obsidian 1.13.7 and 1.15.1 removes no folder, not even an empty one, unless it is told to take what is in it too: a sync that removed the last file of a folder failed there. The folder is looked into first, as before, and then removed so.
-- Inside the desktop app of Obsidian 1.15.1 on a Mac, a vault whose git has an address for SSH at GitHub had its address, branch, name and email in the settings with nothing given, the button for the token was turned off, and "Check" found the branches, with the key of that Mac. With a stand-in for `ssh` that reaches a repository on the same machine, it synced both ways without a token. From a terminal, a sync took a repository of GitHub over SSH, with the same files as a clone made by git.
-- Inside the desktop app of Obsidian 1.16.2 on a Mac, against the git server that comes with git: a text that both sides changed was put together, two files that both changed in the same line stopped the sync, one was settled in the comparison with both versions of the line and the other with a button of the panel, and the sync went on by itself. Files were reverted, a part of a change was taken back, what the last sync did in a file was shown, and the changes of the device were dropped below a path. A sync that was to start while files were reverted did not.
-- With syncs of a folder that were stopped by force at a moment picked at random, also in the middle of a write, while both sides went on to change, add and remove files: no line that a side had written was missing from the repository afterwards, but for what was in a file that was cut off, and what a person chose to give up.
+| | |
+| --- | --- |
+| macOS | Obsidian 1.12.4 and 1.16.2, with git and without |
+| Windows 11 | Obsidian 1.12.4 and 1.16.2, with Git for Windows and without |
+| Linux (Debian 12, on x86-64 and on ARM) | Obsidian 1.12.4 and 1.16.2, with git and without |
+| Android | the app 1.12.4 and 1.16.2 on an emulated tablet. A tablet that one holds in a hand ran an earlier version, for a first sync of a real vault |
+| iPhone, iPad | not at all. How they keep the letters of a name was tried on a Mac |
+| git | 2.25, 2.29, 2.37, 2.40 and 2.98 on a Mac, 2.39 and 2.54 on Linux, 2.56 on Windows |
+| GitHub | a private repository, over SSH and over HTTPS with a token, with files on both sides of its limit of 100 MB. Four devices, among them a phone that was played from a terminal, synced one after the other and at the same time |
 
-## How it syncs
+`e2e` holds what drives Obsidian itself, on a computer and on an Android emulator.
+
+## On a computer whose vault is a git repository
+
+This way is taken where the vault is the top folder of a git repository (also a worktree or a submodule), git 2.25 or later is there, and the address in the settings is empty or the one of that repository. Then:
+
+- A sync fetches, puts together what both sides changed, commits what you changed, pushes, and brings the files, the index and the branch up to that commit. It is with the branch that is checked out and the one that it follows. A branch that follows none goes to the only remote, or to "origin".
+- What you did not commit goes as a commit on top of what the repository has. Commits that you made yourself go as they are, with a merge commit where the repository went on as well. Nothing is made anew, and nothing is ever pushed by force.
+- A text that both sides changed in different lines gets both changes, also where one side gave the file another name (with git 2.38 or later). When both changed the same lines, the sync stops, and you choose in the panel. Until then your files are as they were: git is not left in the middle of a merge, and no file has marks of a conflict in it.
+- Files wait in a folder beside the vault until the commit is on the server, and then take their places in one step each. A file that you change in the meantime stays as you have it, and the next sync deals with it. A sync that was stopped at any point is gone on with by the next one.
+- If part of your changes is staged and part is not, the plugin asks first. What is staged becomes a commit of its own, and the rest one after it. A sync that started by itself waits for you there.
+- While another git is at work (`index.lock`), the sync waits for some seconds and then says so. It never removes a lock. In the middle of a merge, a rebase, a cherry-pick, a revert or a bisect, with a detached HEAD, with a branch named in the settings that is not the one checked out, in a sparse checkout, where a shallow clone does not reach back far enough, and where the repository holds a name that is not UTF-8, it changes nothing and says what to do.
+- Hooks run (`pre-commit`, `pre-push`), and commits are signed where git is told to sign them. What a `pre-commit` hook turns away is not synced, and you are told what it said. `.gitattributes`, line ends, modes and Git LFS are as git has them. "Trim notes before sending" is not used in this way.
+- A submodule, and a repository inside the vault, are left alone. So is a file that git was told not to look at (`skip-worktree`, `assume-unchanged`).
+- The plugin does not change the settings of git, does not touch a stash or another branch, and does not tidy a repository up, neither this one nor one in a folder of the computer that it is sent to. It keeps a folder of its own beside what git keeps, `piecemeal-git` in the folder of git, and nothing in the vault.
+- A vault that this plugin synced in its own way before goes over by itself: what it knew of the last sync counts, so nothing is taken for a change of yours that is none, and its folder `.piecemeal` goes to the trash after the first sync that went well.
+
+Obsidian Git, another plugin, works with the same repository. Let only one of the two sync by itself.
+
+## How it syncs without git
+
+This is the way of a phone, and of a computer where the vault is no git repository or git is not there. What it says of files that both sides changed, of the panel and of dropped changes holds for the way with git too.
 
 The device keeps no commits of its own. A sync compares three things for each path: what both sides last agreed on, what the vault holds, and what the remote holds.
 
@@ -83,11 +93,12 @@ The device keeps no commits of its own. A sync compares three things for each pa
     - A file that is moved from elsewhere into such a path is a removal there and a new file here. The removal is sent, and the new file is dropped.
     - While a file outside of the paths waits for a person, nothing is synced, and nothing is dropped either.
 - A name that is a file on one side and a folder on the other is kept on both: what is here keeps the name, and what the remote has goes beside it, as `name (conflict 2026-11-22 0915)`.
-- What the device changed becomes commits on top of the remote, each with about 4 MB of content. The history of the branch stays a line.
+- What the device changed becomes commits on top of the remote, each with about 4 MB of content on a phone and 32 MB on a computer. The history of the branch stays a line.
 - If another device sends something while a sync runs, the remote refuses what this one sends. The sync then looks at the remote again and goes on from there, up to three times.
 - A file or a folder that gets another name is a removal and a new file to the sync, as it is to git. What it holds is not sent again: the remote has it already.
 - A folder that loses its last file to a sync is removed. One that still holds something, such as a file that is not synced, stays.
 - A file that was changed in the three seconds before a sync is read again by the next one. Its size and time alone would not tell a second change in the same moment.
+- What you typed in an open note and Obsidian did not save yet is saved as the sync starts, and once more right before that note is written over.
 - A file that is changed while its version of the repository is on its way is left as it is: the file is looked at once more right before it is written over. The next sync deals with it. A file that comes in pieces is looked at before the first piece only.
 - The `.gitignore` of the vault and the `.gitignore` files of its folders say what is left out, read as git reads them. A file that the repository tracks stays tracked.
 - A `.gitignore` that a sync is about to take from the repository counts in that sync already. So a vault that meets a repository for the first time does not send what the repository leaves out, and a rule that another device added holds for what this one made in the meantime.
@@ -98,10 +109,9 @@ The device keeps no commits of its own. A sync compares three things for each pa
 - A file and a folder are asked for once, and a second time only when that fails, to tell one that is not there from one that cannot be read. A file that was written and looked at is not asked for its size again. A sync that changed nothing writes nothing: what was agreed on stays in its file as it is.
 - A note that is changed behind the back of Obsidian, by another app while Obsidian does not look, is sent once Obsidian has seen the change, which it does when it comes to the front again.
 - Every file that a sync writes is looked at afterwards, and written again if it does not have the size it should have. A file that cannot be written at all is taken out again and asked for by the next sync, so that a file that is cut off is never taken for a change of yours. A commit or a folder that the plugin kept and cannot read any more is asked for again.
-- A link of the repository is a file in the vault that holds where the link points. This is how git keeps a link where links cannot be made, as on a phone. It stays a link in the repository, also when you write another place into it. From a terminal the sync makes real links, and sends a link as a link, without going into a folder that it points to.
 - A file that was left out of the vault is looked at again by every sync, and comes when what kept it out is gone: the other file of its name was removed or renamed, or the limit was raised above its size. As long as it stays out, a sync asks the repository nothing about it and tells you nothing more.
 
-Branches:
+### Branches
 
 - The sync is with one branch: the one that the settings name, or else the one of the last sync, or else the one that the repository opens with.
 - When you name another branch that the remote has, the vault goes over to it: it takes what that branch has otherwise, and what you had not sent yet goes onto that branch.
@@ -109,18 +119,44 @@ Branches:
 - When the branch of the last sync got another name on the remote and the settings name none, the sync goes on with the branch that the repository opens with now.
 - When the branch is gone from the remote, the vault stays as it is and is sent anew, as a branch without a history. Nothing is removed from the vault because of it. On a device that drops its own changes the sync stops instead and says so, and it does so with a repository that has nothing in it yet.
 
-Files that are too large:
+### What it keeps
+
+The plugin keeps what it knows in the folder `.piecemeal` of the vault: commits, folders, one file that says what was agreed on and, while a sync takes files, what it is about to write, and one that lists the files of the commit that the remote was at. Without that folder, the vault meets the repository as at a first sync. With a file in it that cannot be read, the vault joins the remote anew: nothing is removed on either side, each side gets what only the other has, and the sync stops at a file that differs until you say which version it is to hold. Neither that folder, nor what git keeps under the name `.git`, at the top of the vault or in any folder of it, nor the file in which the plugin kept its settings before, nor the trash of Obsidian, nor the two files in which Obsidian keeps what is open on a device are ever synced. What the repository has under those names stays there and is not taken.
+
+## Links
+
+A symbolic link is a link of the repository (as `git add` has it), and never what it points to. No sync follows one: a file outside of the vault is not read, sent, written or removed, also where a folder on the way to a file is a link.
+
+- **On a computer**, in both ways, links are sent as links and made as links. Obsidian itself does follow them, so you can go on to read a linked folder in it.
+- On Windows a link can only be made with the right to do so (developer mode, or an administrator), and Git for Windows makes none unless `core.symlinks` is on. Without that a link is a file that holds where it points, as git has it there. A junction is left alone with all that is behind it, and the panel names it: git would take it for a folder and send what is behind it.
+- **On a phone** a link of the repository is a file that holds where it points. A phone has no way to make one, and the app has no way to tell one. Another place written into that file goes back as a link. More than one line, or a text that is too long for a place, makes it a file, for everybody.
+- A link that gives way to what the repository has goes to `.trash` in the vault if it is in no commit.
+
+Up to 0.12.1 a computer followed links: what a link pointed to went to the repository as files, also from outside of the vault, and what came for such a file was written to where the link pointed. If a vault of yours has links:
+
+- Look through the repository for files that you did not mean to send. They stay in its history after they are removed from it. For something secret, change the secret first, and then have the history rewritten (`git filter-repo`) and the old commits removed by the host.
+- The first sync of this version asks before links take the place of those files in the repository. What the links point to stays as it is.
+- Bring every computer to this version. An older one would follow the links again.
+
+## Large files
+
+**On a computer there is no limit of the plugin.** Only the server has a say.
+
+- What the server turns away for its size stays in the vault, everything else goes, and the panel names the files with what the server said. They are not written into `.gitignore`. They are tried again when they get smaller, and after 30 days. GitHub takes no file above 100 MB and no more than 2 GB at once: more than 500 MB goes as more than one commit.
+- With git there is nothing else to say. Without it, a file is held in memory three times over while it is sent. So a file above an eighth of the memory of the computer, or above 1.9 GB, is left out, and you are told. Use git for such files.
+- A file that a phone wrote into `.gitignore` as too large, in the part that the plugin keeps, is sent by the first computer that has it, and its line goes.
+- To keep large files out of the history, use Git LFS. The plugin does not turn it on by itself. With git, a vault that uses it works as it is.
+
+**On a phone** a file is held in memory whole, and an app that takes too much is ended by the phone.
 
 - A new file above the limit (20 MB unless you change it) is not sent. Its path is written into a part of `.gitignore` that the plugin keeps, between two marker lines, and you are told. The file stays in the vault.
-- A file of the repository above the limit is asked for in ranges of bytes and written piece by piece. The pieces are added up to the id that git gives the file, and a file with another id is not put into the vault. This works on GitHub, which has a way of its own to tell sizes and to give a part of a file.
-- Another server is asked for the sizes as git asks for them (`object-info`). Where it answers, batches are made up by the real sizes, and a file above the limit is left out of the vault, and you are told. It cannot come in pieces there. The server that comes with git answers once `transfer.advertiseObjectInfo` is set.
-- A file of the repository above the limit that cannot come, under a name that the vault holds a file of: both stay as they are, and every sync says so. The file of the vault is not sent over the one of the repository. If the vault changed its file too, the sync stops at it, as at any file that both sides changed. "Keep the repository's" takes the version of the repository in pieces where it can come so, and says that it is too large where it cannot.
-- A server that does not answer does not tell how large a file is before it sends it, so there a file comes in one piece, however large it is. The size of a file is then guessed from the files of the same kind that came before it, by the ending of its name, and a batch is made up by these guesses. The first file of a kind that is rarely text is asked for by itself.
+- A file of the repository above the limit is asked for in ranges of bytes and written piece by piece. The pieces are added up to the id that git gives the file, and a file with another id is not put into the vault. This works on GitHub, which has a way of its own to tell sizes and to give a part of a file, and with a token.
+- Another server is asked for the sizes as git asks for them (`object-info`). Where it answers, a file above the limit is left out of the vault, and you are told. The server that comes with git answers once `transfer.advertiseObjectInfo` is set.
+- A server that does not answer, as those of GitLab and Codeberg, does not tell how large a file is before it sends it, so there a file comes in one piece, however large it is. The size is guessed from the files of the same kind that came before it. If the app is ended by such a file twice, the file is left out from then on, you are told, and the rest goes on.
 - A tracked file that grows above the limit on the device is not sent. The repository keeps its version, and every sync says so.
 - A tracked file above the limit that gets another name on the device keeps what the repository has for it, under the new name. It is too large to be read, so it is known by its size: a new file above the limit that has, to the byte, the size of a tracked file that is gone is taken for that file.
 - A file above the limit that the vault holds before it was ever synced, and that the repository has under the same name, is no new file. If it has the size of the one of the repository to the byte, it is taken for that file. If it has another size, the one of the repository takes its place at a first sync, where its size is known. Otherwise both stay as they are, and every sync says so.
-
-The plugin keeps what it knows in the folder `.piecemeal` of the vault: commits, folders, one file that says what was agreed on and, while a sync takes files, what it is about to write, and one that lists the files of the commit that the remote was at. Without that folder, the vault meets the repository as at a first sync. With a file in it that cannot be read, the vault joins the remote anew: nothing is removed on either side, each side gets what only the other has, and the sync stops at a file that differs until you say which version it is to hold. Neither that folder, nor what git keeps under the name `.git`, at the top of the vault or in any folder of it, nor the file in which the plugin kept its settings before, nor the trash of Obsidian, nor the two files in which Obsidian keeps what is open on a device are ever synced. What the repository has under those names stays there and is not taken.
+- A file of the repository above the limit that cannot come, under a name that the vault holds a file of: both stay as they are, and every sync says so. If the vault changed its file too, the sync stops at it. "Keep the repository's" takes the version of the repository in pieces where it can come so, and says that it is too large where it cannot.
 
 ## Trying it
 
@@ -138,13 +174,13 @@ In Obsidian: build, then copy `main.js`, `manifest.json` and `styles.css` to `.o
 
 On a computer whose git works with the vault already, all of this is there without you: the address, the branch, and the name and email of the commits are what git says, and follow it when it says something else. What you give in the settings goes before it, and what you empty there is as git says again.
 
-- The remote and the branch are those that the branch checked out here follows. If it follows none, the remote is the only one there is, or "origin". So a sync goes to the branch that is checked out.
+- The remote and the branch are those that the branch checked out here follows.
 - No token is needed where git can do without one. The plugin reaches the repository as git does: with your key for SSH, or with the login that git keeps for HTTPS. When you open the settings, the server is asked whether that lets you write. If it does, the button for the token is turned off. A token that is given is used in place of it.
 - Nobody is asked for a password while a sync runs. A key with a password has to be in the agent of ssh, and the server has to be one that ssh knows.
-- Files that the settings of git name with `include` are read, and with `includeIf` where the condition is on the place of the repository (`gitdir`). Other conditions, the settings of the whole computer, and those of a single worktree (`config.worktree`) are not looked at. Nor is a `pushurl`: the address to fetch from is used for both.
-- Without a token GitHub is not asked for the sizes of the files, nor for a large file in pieces. A file above the limit comes whole.
+- For what the settings of the plugin show, files that the settings of git name with `include` are read, and with `includeIf` where the condition is on the place of the repository (`gitdir`). Other conditions, the settings of the whole computer, and those of a single worktree (`config.worktree`) are not looked at. Nor is a `pushurl`: the address to fetch from is used for both.
+- Where the plugin syncs by itself without a token, GitHub is not asked for the sizes of the files, nor for a large file in pieces.
 
-The vault has to be the top folder of the repository. The plugin changes nothing in `.git`. So after a sync of the plugin, git takes what came for changes of yours until its branch is brought up to the remote: `git fetch`, then `git reset origin/main`, which leaves the files as they are.
+A computer that syncs without git though the vault has a `.git` (there is no git program, or the address in the settings is another one) leaves that `.git` as it is. To git, what comes then looks like changes of yours.
 
 The token goes to the server as git sends it, as a password. GitHub and GitLab take it under any name. A host that wants the name of your account with it gets the name from the address: `https://name@host/you/vault.git`.
 
@@ -166,7 +202,7 @@ Try it on a copy of a vault first.
 - A part of what changed in a file can be taken back too. In the comparison of a changed file each change has three buttons: the lines as they were, yours, or both. Every change starts with yours, and "Save what is chosen" writes what comes of it. "Revert the whole file" is under the comparison.
 - To revert, the repository is asked for what the files held, for all of them in as few requests as their size allows. Nothing is touched before the answer is there, so without a network nothing happens. A file that was above the limit of the settings at the last sync is left as it is.
 - The device does not keep what a file held at the last sync, so the repository is asked for it when a comparison opens. Without a network the list is there and a comparison is not, except for a new file.
-- A file that is not a text, and one that is larger than 5 MB as it was or as it is, says "Diff not supported".
+- A file that is not a text, and on a phone one that is larger than 5 MB as it was or as it is, says "Diff not supported".
 - Two texts that differ in many lines are compared piece by piece, between the lines that both have exactly once, as `git diff --patience` does. So a text of 5 MB and a hundred thousand lines with thousands of changes is compared in about a tenth of a second on a computer, and what the comparison holds besides the two texts stays small. A piece that is too far apart by itself is shown as one change, and the comparison says so.
 - The panel lists the files of the last sync by what was done with them: taken, sent, put together, removed. A file that you press shows what the sync changed in it, line by line: the file as the two sides had agreed on it before the sync, and as the sync left it, as `git diff` shows two commits. Both are in the repository, so it is asked for them, both in one request. Where the vault still holds the file as the sync left it, that is read from the vault, and only the version before is asked for. "Open the file" is under the comparison. A copy that is still beside its file shows how the two differ, as "Compare" does. A file that the sync left as it was, as one too large to send, opens when you press it.
 - The same list shows every file of the vault that has a copy beside it, with three buttons: one that a name that is a file on one side and a folder on the other left, or one that a version up to 0.7.1 made for a file that both sides changed. "Compare" shows how the two differ, line by line: a line that only the repository has, and one that only the copy has. Both are in the vault, so that needs no network. "Keep the repository's" removes the copy, and "Take the copy" puts the copy in the place of the file. The two are under the comparison as well.
@@ -176,32 +212,29 @@ Try it on a copy of a vault first.
 - Obsidian reads its own settings, and the code of this plugin, when it starts. After a sync that took some of them, or the files of a plugin that could not be turned off or on again, the notice stays and tells you to close Obsidian and open it again. Until then Obsidian goes on with what it read, and writes that back when you change a setting.
 - The list of the plugins that are on is a file of the settings too, and a sync takes the one of the repository. If that list does not name this plugin, the plugin adds itself to it again, and the next sync sends the list. Otherwise the plugin would be off the next time Obsidian starts.
 - A file that another device removed goes where Obsidian puts the files that you delete, as its settings say: its trash, the one of the system, or nowhere.
+- A folder can be open in two windows, as where a symbolic link leads to it: Obsidian takes that for two vaults, each with settings of its own. The two windows then sync, revert and settle one after the other, and what is typed in one of them is saved before the other writes over that note. One waits for up to 20 seconds, and then says that the other is at work, as it is while a dialog of it waits for you. A sync that started by itself says nothing of that and leaves it to the other one.
 - A sync that failed says what to do where that is known: give a token, look at the address, connect the device. If the server turned away what was sent, it says what the server said about it.
 - What the server turns away is sent again after a moment, up to three times: a server that is still at work on what it got turns away what comes right after.
 
 ## Not done yet
 
-- On a real device it has run once, the first sync of an Android tablet. It has not run on a real phone, and not on iOS. Inside Obsidian on a Mac it ran in the desktop app only, as told under "State".
-- That a plugin is turned off while a sync writes its files ran with one plugin only, in the desktop app on a Mac and in the mobile app on an emulated Android tablet, both of Obsidian 1.15.1. It has not run on a device that one holds in a hand, nor on iOS.
-- That a phone closes the sidebar for a file that is opened from the panel has not run inside Obsidian.
-- How long a sync takes was measured with a git server on the same machine. With a host that takes its time for each request, where the look at the vault goes on while the host answers, it was not.
+- It has not run on an iPhone or an iPad, and this version not on an Android device that one holds in a hand.
 - All that the plugin says is in English.
-- That a computer goes by the settings of git came in 0.11.0, and that it needs no token in 0.12.0. Neither has run inside Obsidian on Windows or Linux, nor in a version of Obsidian before 1.13, which draws the settings in another way. Nothing was sent to GitHub over SSH yet, only taken from it. The login that git keeps for HTTPS ran in the tests only.
-- What changed in the repository and was not taken yet is not shown before a sync, and neither is what a file held at an earlier sync than the last one. The device asks for the newest commit only.
-- What came after the runs inside Obsidian on a computer and with a private repository on GitHub has not run there: links, branches, the look at every write. It ran in the tests and on the emulated phone.
-- That a sync stops at a file that both sides changed, with what the panel offers for it, and "Drop changes of this device" ran inside Obsidian on a Mac only, not on a phone or a tablet. With changes dropped, a plugin list from the repository that does not name this plugin is dropped back to that list by each sync, and this plugin adds itself to it again each time.
+- What changed in the repository and was not taken yet is not shown before a sync, and neither is what a file held at an earlier sync than the last one.
+- What gives way at a first sync, what another device removed, and what you revert goes where Obsidian puts deleted files. With Obsidian set to delete for good, and for a file that Obsidian puts into no trash, that is nowhere. The trash of Obsidian inside the vault is a hidden folder that is not synced.
+- Two windows of one Obsidian take turns with a folder that both have open. Two Obsidians with a profile each, or on two computers that share the folder, do not know of each other: let only one of them sync, or changes can get lost.
+- A device that keeps the letters of a name apart cannot hold two files whose names differ in this only. The second one is left out of the vault, like one that differs in capital letters only.
+
+Without git, as on a phone:
+
 - A sync that is stopped by force in the moment in which it writes a file can leave that file cut off. If the repository changed it too, the next sync stops at it then, and you choose. At a first sync that goes on, the version of the repository takes its place.
-- What gives way at a first sync, what another device removed, and what you revert goes where Obsidian puts deleted files, as before. With Obsidian set to delete for good, and for a file that Obsidian puts into no trash, that is nowhere. The trash of Obsidian inside the vault is a hidden folder that is not synced.
-- That the repository is right at a first sync came after the sync of the tablet. It ran in the tests, from a terminal against a copy of that vault with the files of the tablet as they were, and inside Obsidian on an emulated tablet. On a device that one holds in a hand and inside the desktop app it has not run yet.
+- With changes dropped, a plugin list from the repository that does not name this plugin is dropped back to that list by each sync, and this plugin adds itself to it again each time.
 - A name of a file or a folder in the repository that is not UTF-8, as an old Windows may have given it, stops the sync, which says so. It has to get another name on a computer first.
 - A line of `.gitignore` counts for a name with the same capital letters only, as with git on Linux. Git on a Mac and on Windows does not tell them apart.
-- Files that a repository keeps with Git LFS come as the small files that stand for them, as they do for a git without LFS.
+- Files that a repository keeps with Git LFS come as the small files that stand for them.
 - The server has to speak version 2 of the git protocol, which git has done since 2018, and name its objects with SHA-1.
-- A device that keeps the letters of a name apart cannot hold two files whose names differ in this only. The second one is left out of the vault, like one that differs in capital letters only.
-- Inside Obsidian on a computer a link is not made as a link either, though it could be there. A link that you make in such a vault yourself is followed: what it points to is sent as files of the vault.
-- A repository inside the repository is left alone, as git leaves it unless it is told otherwise: it stays in the repository and is not made in the vault.
-- A file above the limit that is changed twice in the same moment, to the same size, is not seen as changed. It is too large to read again.
-- GitLab and Codeberg do not answer when git asks for sizes, and have no way that the plugin knows to give a part of a file. So there a batch can be larger than meant, and a file above the limit comes whole.
+- A repository inside the repository stays in the repository and is not made in the vault.
+- A file above the limit that is changed twice in the same moment, to the same size, is not seen as changed.
 
 ## Development
 
@@ -215,12 +248,14 @@ npm run build   # type check, then the main.js of a release
 
 A release is made by a tag with the version of `manifest.json` as its name. GitHub then checks and builds the plugin, attests that `main.js`, `manifest.json` and `styles.css` were built there from this source, and puts them into the release. The directory of Obsidian finds a new release by itself in time, and at once when "Check for new releases" is pressed on the page of the plugin at community.obsidian.md. It then reviews the release.
 
-- `src/git` holds the git protocol, the objects, and the sync. It knows nothing about Obsidian, so its tests run with plain Node.js against a git server on the same machine.
-- `src/platform` holds how the plugin reads and writes files, talks to a server, turns other plugins off and on inside Obsidian, and how it reads the settings of git and runs programs on a computer.
-- `tests` holds what runs on Node.js only and is no part of the plugin: files and HTTP for the tests, the git server that they talk to and that makes commits with a time that a test names, the script that syncs from a terminal, and file systems that play a phone: one that does not tell capital letters from small ones, one that takes the letters of a name apart, and one that loses a write now and then.
+- `src/git` holds both ways to sync: `sync.ts` with the git protocol and the objects, and `repository.ts` with the git program. It knows nothing about Obsidian and starts no program itself, so its tests run with plain Node.js against a git server on the same machine.
+- `src/platform` holds how the plugin reads and writes files, links among them, talks to a server, finds and runs programs on a computer, does heavy work beside the app, turns other plugins off and on inside Obsidian, and has windows take turns.
 - `src/main.ts` is the plugin: the commands, the icon, and what it tells you while a sync runs and after it.
 - `src/ui` holds the settings and how they are kept, the dialogs, the panel of the sidebar, the comparison of a file, and the words that the plugin says. `styles.css` is how they look.
-- `node tests/bench.ts [notes]` times the kinds of sync on a vault of that many notes, against the git server of the tests. `node --expose-gc tests/diffbench.ts` times the comparison of two texts of 5 MB, and says how much it holds.
+- `tests` holds what runs on Node.js only and is no part of the plugin: the git server of the tests, files that behave as those of a phone or of Obsidian do, a script that syncs from a terminal, and what measures.
+    - `node tests/soak.ts [seconds] [seed]` lets devices change one repository at random.
+    - `node tests/bench.ts [notes]` times the kinds of sync on a vault of that many notes. `node --expose-gc tests/diffbench.ts` times the comparison of two texts of 5 MB, and says how much it holds.
+- `e2e` runs the built plugin inside Obsidian: `desktop.ts` on a computer, `android.ts` on an emulator. The top of each file says how.
 
 ## License
 

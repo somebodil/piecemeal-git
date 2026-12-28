@@ -1,7 +1,7 @@
 import { concat, encode, fromHex, toHex } from "./bytes.ts";
 import { type GitObject, objectId, type ObjectType } from "./objects.ts";
 import { sha1 } from "./sha1.ts";
-import { deflate, inflateAt } from "./zlib.ts";
+import { type Apart, APART_BYTES, deflate, inflateAt } from "./zlib.ts";
 
 const TYPE_OF: Record<number, ObjectType> = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" };
 const NUMBER_OF: Record<ObjectType, number> = { commit: 1, tree: 2, blob: 3, tag: 4 };
@@ -25,11 +25,14 @@ interface Entry {
 
 /**
  * Reads every object of a pack. A delta against an object that is not in the
- * pack is looked up with `external`.
+ * pack is looked up with `external`. With `apart` a large object does not hold
+ * up the app, if it is the last of the pack: only of that one it is known
+ * where it ends. A large file is mostly asked for by itself.
  */
 export async function parsePack(
   pack: Uint8Array,
   external?: (oid: string) => Promise<GitObject | null>,
+  apart?: Apart,
 ): Promise<PackedObject[]> {
   if (pack.length < 32 || toHex(pack.subarray(0, 4)) !== "5041434b") {
     throw new Error("pack: no PACK header");
@@ -71,9 +74,16 @@ export async function parsePack(
     } else if (TYPE_OF[type] === undefined) {
       throw new Error(`pack: unknown object type ${type}`);
     }
-    const inflated = inflateAt(pack, pos, size);
-    entry.data = inflated.data;
-    pos = inflated.end;
+    if (apart !== undefined && i === count - 1 && size >= APART_BYTES) {
+      entry.data = await apart.inflate(pack.subarray(pos, pack.length - 20));
+      if (entry.data.length !== size) {
+        throw new Error(`pack: an object at ${pos} does not inflate to its ${size} bytes`);
+      }
+    } else {
+      const inflated = inflateAt(pack, pos, size);
+      entry.data = inflated.data;
+      pos = inflated.end;
+    }
     entries.set(offset, entry);
   }
 
@@ -193,7 +203,7 @@ function applyDelta(base: Uint8Array, delta: Uint8Array): Uint8Array {
 }
 
 /** Writes a pack of whole objects. No deltas: the packs of a phone are small. */
-export async function writePack(objects: GitObject[]): Promise<Uint8Array> {
+export async function writePack(objects: GitObject[], apart?: Apart): Promise<Uint8Array> {
   const head = new Uint8Array(12);
   head.set(encode("PACK"));
   const view = new DataView(head.buffer);
@@ -211,8 +221,10 @@ export async function writePack(objects: GitObject[]): Promise<Uint8Array> {
       size = Math.floor(size / 128);
     }
     header.push(byte);
-    parts.push(new Uint8Array(header), deflate(object.data));
+    parts.push(new Uint8Array(header), apart !== undefined && object.data.length >= APART_BYTES ? await apart.deflate(object.data) : deflate(object.data));
   }
-  const body = concat(parts);
-  return concat([body, fromHex(await sha1(body))]);
+  // The checksum of all before it gets its place at once: a second copy of a large pack is one too many
+  const pack = concat([...parts, new Uint8Array(20)]);
+  pack.set(fromHex(await sha1(pack.subarray(0, pack.length - 20))), pack.length - 20);
+  return pack;
 }

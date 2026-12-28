@@ -5,6 +5,7 @@ import { type FileStat, type Fs } from "../src/git/fs.ts";
  * write is said to be done, and the file is there and empty.
  */
 export class FlakyFs implements Fs {
+  readonly links = null;
   private readonly inner: Fs;
   private readonly fails: (path: string, nth: number) => boolean;
   private writes = 0;

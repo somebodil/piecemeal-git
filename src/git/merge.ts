@@ -1,7 +1,7 @@
-import { encode } from "./bytes.ts";
+import { concat, encode } from "./bytes.ts";
 
 /** A run of lines of the old text, and the run of lines of the new text that took its place. Ends are not included. */
-export interface Change {
+interface Change {
   oldStart: number;
   oldEnd: number;
   newStart: number;
@@ -14,7 +14,7 @@ export interface Change {
  * that are taken out from among lines like them, can be told as a change a
  * few lines further up or down just as well. `git` may tell it the other way.
  */
-function reach(change: Change, before: Change | undefined, after: Change | undefined, a: number[], b: number[]): [number, number] {
+function reach(change: Change, before: Change | undefined, after: Change | undefined, a: ArrayLike<number>, b: ArrayLike<number>): [number, number] {
   let low = change.oldStart;
   let high = change.oldEnd;
   const floor = before?.oldEnd ?? 0;
@@ -37,37 +37,100 @@ function reach(change: Change, before: Change | undefined, after: Change | undef
   return [low, high];
 }
 
-/** A text with more lines than this is not merged */
+/** A text with more lines than this is not compared, unless the whole of it is asked for */
 const MAX_LINES = 200_000;
 /** Two texts that differ in more lines than this are not compared to the end */
 const MAX_DISTANCE = 4_000;
+/** About how much of a text is turned into letters at a time */
+const PIECE_BYTES = 4 * 1024 * 1024;
 
-/** The lines of a text, each with the end of line that it has. Null if it is not text. */
-function lines(data: Uint8Array): string[] | null {
-  // As git has it: what holds a zero byte is not text
+const LINE_END = 10;
+
+/** The lines of a text, each with the end of line that it has: the text as it is, and where each line starts. */
+export class Lines {
+  readonly data: Uint8Array;
+  /** Where each line starts, and at the end where the last one ends */
+  readonly starts: Int32Array;
+
+  constructor(data: Uint8Array, starts: Int32Array) {
+    this.data = data;
+    this.starts = starts;
+  }
+
+  get length(): number {
+    return this.starts.length - 1;
+  }
+
+  /** The bytes of a run of lines. The end is not included. */
+  bytes(start: number, end: number): Uint8Array {
+    return this.data.subarray(this.starts[start], this.starts[end]);
+  }
+
+  at(line: number): string {
+    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(this.bytes(line, line + 1));
+  }
+}
+
+/** Finds the lines of a text. Null if it is not text, as git has it: it holds a zero byte. Null too if it has more lines than `most`. */
+function linesOf(data: Uint8Array, most: number): Lines | null {
   if (data.includes(0)) {
     return null;
   }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
-  } catch {
+  let count = 0;
+  for (let at = data.indexOf(LINE_END); at >= 0; at = data.indexOf(LINE_END, at + 1)) {
+    count++;
+  }
+  if (data.length > 0 && data[data.length - 1] !== LINE_END) {
+    count++;
+  }
+  if (count > most) {
     return null;
   }
-  const out: string[] = [];
-  let start = 0;
-  for (;;) {
-    const end = text.indexOf("\n", start);
-    if (end < 0) {
-      break;
+  const starts = new Int32Array(count + 1);
+  let at = 0;
+  for (let line = 1; line < count; line++) {
+    at = data.indexOf(LINE_END, at) + 1;
+    starts[line] = at;
+  }
+  starts[count] = data.length;
+  return new Lines(data, starts);
+}
+
+/**
+ * Gives every line a number, the same one to lines that are the same, so
+ * that two lines are compared in one step.
+ * @param numbers the numbers that were given until now
+ * @returns null if the text is not UTF-8
+ */
+function numbered(lines: Lines, numbers: Map<string, number>): Int32Array | null {
+  const out = new Int32Array(lines.length);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let line = 0;
+  while (line < lines.length) {
+    // Whole lines, a few megabytes of them: one string of all of it may be more than a string can be
+    let end = line + 1;
+    while (end < lines.length && lines.starts[end + 1] - lines.starts[line] <= PIECE_BYTES) {
+      end++;
     }
-    out.push(text.slice(start, end + 1));
-    start = end + 1;
+    let text: string;
+    try {
+      text = decoder.decode(lines.bytes(line, end));
+    } catch {
+      return null;
+    }
+    for (let at = 0; line < end; line++) {
+      const next = text.indexOf("\n", at) + 1;
+      const one = text.slice(at, next === 0 ? undefined : next);
+      at = next;
+      let number = numbers.get(one);
+      if (number === undefined) {
+        number = numbers.size;
+        numbers.set(one, number);
+      }
+      out[line] = number;
+    }
   }
-  if (start < text.length) {
-    out.push(text.slice(start));
-  }
-  return out.length > MAX_LINES ? null : out;
+  return out;
 }
 
 /**
@@ -152,50 +215,48 @@ function diff(a: ArrayLike<number>, b: ArrayLike<number>, maxDistance = MAX_DIST
   return changes.reverse();
 }
 
-/** True for what git takes for a text, and this can read as one. */
-export function isText(data: Uint8Array): boolean {
-  return lines(data) !== null;
+/**
+ * True for what git takes for a text, and this can read as one.
+ * @param whole true for a text of any length
+ */
+export function isText(data: Uint8Array, whole = false): boolean {
+  const lines = linesOf(data, whole ? Infinity : MAX_LINES);
+  return lines !== null && numbered(lines, new Map()) !== null;
 }
 
 /**
  * Puts together what two sides made of one text, line by line, as
  * `git merge-file` does. Null if it cannot be done without a person: a side
  * is not text, or both changed the same lines or lines next to each other.
+ *
+ * @param whole true for texts of any length, however far apart they are. That
+ *   can take a while, and is for where nothing waits for it.
  */
-export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): Uint8Array | null {
-  const baseLines = lines(base);
-  const ourLines = lines(ours);
-  const theirLines = lines(theirs);
+export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array, whole = false): Uint8Array | null {
+  const most = whole ? Infinity : MAX_LINES;
+  const [baseLines, ourLines, theirLines] = [base, ours, theirs].map((data) => linesOf(data, most));
   if (baseLines === null || ourLines === null || theirLines === null) {
     return null;
   }
-  // A number for each line that is there, so that two lines are compared in one step
   const numbers = new Map<string, number>();
-  const numbered = (list: string[]): number[] =>
-    list.map((line) => {
-      let number = numbers.get(line);
-      if (number === undefined) {
-        number = numbers.size;
-        numbers.set(line, number);
-      }
-      return number;
-    });
-  const b = numbered(baseLines);
-  const o = numbered(ourLines);
-  const t = numbered(theirLines);
-  const mine = diff(b, o);
-  const yours = diff(b, t);
+  const [b, o, t] = [baseLines, ourLines, theirLines].map((lines) => numbered(lines, numbers));
+  if (b === null || o === null || t === null) {
+    return null;
+  }
+  // A part that is too far apart is one change with all its lines, which can only meet more of the other side's
+  const changes = (to: Int32Array): Change[] | null => diff(b, to) ?? (whole ? compare(b, to, numbers.size).changes : null);
+  const mine = changes(o);
+  const yours = changes(t);
   if (mine === null || yours === null) {
     return null;
   }
 
-  // Runs of lines, not lines: a call takes only so many arguments, and a text can have more lines than that
-  const out: string[][] = [];
+  const out: Uint8Array[] = [];
   let at = 0;
   let i = 0;
   let j = 0;
-  const take = (change: Change, from: string[]): void => {
-    out.push(baseLines.slice(at, change.oldStart), from.slice(change.newStart, change.newEnd));
+  const take = (change: Change, from: Lines): void => {
+    out.push(baseLines.bytes(at, change.oldStart), from.bytes(change.newStart, change.newEnd));
     at = change.oldEnd;
   };
   while (i < mine.length || j < yours.length) {
@@ -218,7 +279,7 @@ export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): 
         m.oldStart === y.oldStart &&
         m.oldEnd === y.oldEnd &&
         m.newEnd - m.newStart === y.newEnd - y.newStart &&
-        o.slice(m.newStart, m.newEnd).every((line, n) => line === t[y.newStart + n]);
+        o.subarray(m.newStart, m.newEnd).every((line, n) => line === t[y.newStart + n]);
       if (!alike) {
         return null;
       }
@@ -227,15 +288,15 @@ export function merge3(base: Uint8Array, ours: Uint8Array, theirs: Uint8Array): 
       j++;
     }
   }
-  out.push(baseLines.slice(at));
-  return encode(out.flat().join(""));
+  out.push(baseLines.bytes(at, baseLines.length));
+  return concat(out);
 }
 
 /** Two texts, line by line, and what changed from the first to the second. */
 export interface TextDiff {
   /** The lines of each text, each with the end of line that it has */
-  before: string[];
-  after: string[];
+  before: Lines;
+  after: Lines;
   /** The runs of lines that changed, from the top of the texts down */
   changes: Change[];
   /**
@@ -364,30 +425,16 @@ function compare(a: Int32Array, b: Int32Array, kinds: number): { changes: Change
 /**
  * Compares two texts line by line, as `git diff` does. Null if one of them
  * is not a text, or has more lines than are compared.
+ * @param whole true for texts of any length
  */
-export function diffText(before: Uint8Array, after: Uint8Array): TextDiff | null {
-  const a = lines(before);
-  const b = lines(after);
-  if (a === null || b === null) {
-    return null;
-  }
-  // A number for each line that is there, so that two lines are compared in one step
+export function diffText(before: Uint8Array, after: Uint8Array, whole = false): TextDiff | null {
+  const most = whole ? Infinity : MAX_LINES;
+  const a = linesOf(before, most);
+  const b = linesOf(after, most);
   const numbers = new Map<string, number>();
-  const numbered = (list: string[]): Int32Array => {
-    const out = new Int32Array(list.length);
-    for (let i = 0; i < list.length; i++) {
-      let number = numbers.get(list[i]);
-      if (number === undefined) {
-        number = numbers.size;
-        numbers.set(list[i], number);
-      }
-      out[i] = number;
-    }
-    return out;
-  };
-  const x = numbered(a);
-  const y = numbered(b);
-  return { before: a, after: b, ...compare(x, y, numbers.size) };
+  const x = a === null ? null : numbered(a, numbers);
+  const y = b === null ? null : numbered(b, numbers);
+  return a === null || b === null || x === null || y === null ? null : { before: a, after: b, ...compare(x, y, numbers.size) };
 }
 
 /**
@@ -397,36 +444,34 @@ export function diffText(before: Uint8Array, after: Uint8Array): TextDiff | null
  * @param choices for each change of the comparison: 0 for the lines of the
  *   text before, 1 for those of the text after, 2 for both, the ones before first
  */
-export function chosenText(diffed: TextDiff, choices: ArrayLike<number>): string {
+export function chosenText(diffed: TextDiff, choices: ArrayLike<number>): Uint8Array {
   const { before, after, changes } = diffed;
-  const out: string[] = [];
+  const out: Uint8Array[] = [];
+  const take = (from: Lines, start: number, end: number): void => {
+    if (start === end) {
+      return;
+    }
+    // The last line of a text may have no end. Put before another line, it gets one, as that line has it.
+    const last = out.at(-1);
+    if (last !== undefined && last[last.length - 1] !== LINE_END) {
+      const next = from.bytes(start, start + 1);
+      out.push(encode(next[next.length - 1] === LINE_END && next[next.length - 2] === 13 ? "\r\n" : "\n"));
+    }
+    out.push(from.bytes(start, end));
+  };
   let at = 0;
   changes.forEach((change, i) => {
-    for (let line = at; line < change.oldStart; line++) {
-      out.push(before[line]);
-    }
+    take(before, at, change.oldStart);
     if (choices[i] !== 1) {
-      for (let line = change.oldStart; line < change.oldEnd; line++) {
-        out.push(before[line]);
-      }
+      take(before, change.oldStart, change.oldEnd);
     }
     if (choices[i] === 1 || choices[i] === 2) {
-      for (let line = change.newStart; line < change.newEnd; line++) {
-        out.push(after[line]);
-      }
+      take(after, change.newStart, change.newEnd);
     }
     at = change.oldEnd;
   });
-  for (let line = at; line < before.length; line++) {
-    out.push(before[line]);
-  }
-  // The last line of a text may have no end. Put before another line, it gets one, as that line has it.
-  for (let i = 0; i < out.length - 1; i++) {
-    if (!out[i].endsWith("\n")) {
-      out[i] += out[i + 1].endsWith("\r\n") ? "\r\n" : "\n";
-    }
-  }
-  return out.join("");
+  take(before, at, before.length);
+  return concat(out);
 }
 
 /** A line of a comparison as it is shown, or a run of lines that are the same on both sides and are not shown. */
@@ -466,10 +511,10 @@ export function* diffRows(diffed: TextDiff, context = 3): Generator<DiffRow> {
       break;
     }
     for (let line = change.oldStart; line < change.oldEnd; line++) {
-      yield { kind: "removed", text: before[line], oldLine: line + 1, newLine: null, change: i };
+      yield { kind: "removed", text: before.at(line), oldLine: line + 1, newLine: null, change: i };
     }
     for (let line = change.newStart; line < change.newEnd; line++) {
-      yield { kind: "added", text: after[line], oldLine: null, newLine: line + 1, change: i };
+      yield { kind: "added", text: after.at(line), oldLine: null, newLine: line + 1, change: i };
     }
     oldAt = change.oldEnd;
     newAt = change.newEnd;
@@ -477,9 +522,9 @@ export function* diffRows(diffed: TextDiff, context = 3): Generator<DiffRow> {
 }
 
 /** Rows for lines that are the same on both sides: `count` of them from `oldStart` of the old text. */
-export function* sameRows(before: string[], oldStart: number, newStart: number, count: number): Generator<DiffRow> {
+export function* sameRows(before: Lines, oldStart: number, newStart: number, count: number): Generator<DiffRow> {
   for (let i = 0; i < count; i++) {
-    yield { kind: "same", text: before[oldStart + i], oldLine: oldStart + i + 1, newLine: newStart + i + 1, change: null };
+    yield { kind: "same", text: before.at(oldStart + i), oldLine: oldStart + i + 1, newLine: newStart + i + 1, change: null };
   }
 }
 

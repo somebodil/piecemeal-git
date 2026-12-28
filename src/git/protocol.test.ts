@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { nodeHttp } from "../../tests/node.ts";
-import { TestServer } from "../../tests/server.ts";
+import { isGit, TestServer } from "../../tests/server.ts";
 import { concat, encode } from "./bytes.ts";
 import { FLUSH, pkt } from "./pktline.ts";
 import { objectId, parseCommit, parseTree, serializeCommit, serializeTree, signature } from "./objects.ts";
@@ -124,7 +124,7 @@ describe("the git protocol against a real server", () => {
     const both = concat([
       band(2, "error: GH013: Repository rule violations found for refs/heads/main.\n"),
       band(1, report.subarray(0, 9)),
-      band(2, "\rReview all repository rules at the page of the repository\n\n"),
+      band(2, "\r\0Review all repository rules at the page of the repository\n\n"),
       band(1, report.subarray(9)),
       FLUSH,
     ]);
@@ -136,7 +136,10 @@ describe("the git protocol against a real server", () => {
 
   it("reads what the server can do, and the sizes of objects where it tells them", async () => {
     assert.equal((await capabilities(nodeHttp, { url })).get("fetch")?.includes("filter"), true);
-    assert.equal((await capabilities(nodeHttp, { url })).has("object-info"), false);
+    if (isGit(50)) {
+      // Older ones tell them unasked
+      assert.equal((await capabilities(nodeHttp, { url })).has("object-info"), false);
+    }
     server.git("one.git", "config", "transfer.advertiseObjectInfo", "true");
     assert.equal((await capabilities(nodeHttp, { url })).has("object-info"), true);
     const blobs = server

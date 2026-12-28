@@ -1,19 +1,21 @@
-import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TFile, type WorkspaceLeaf } from "obsidian";
+import { debounce, Notice, Platform, Plugin, setIcon, type TAbstractFile, TextFileView, TFile, type WorkspaceLeaf } from "obsidian";
 import { type GitSettings } from "./git/config.ts";
 import { droppedPaths } from "./git/drop.ts";
 import { VerifiedFs } from "./git/fs.ts";
 import { githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
 import { type Http } from "./git/http.ts";
-import { objectId } from "./git/objects.ts";
+import { MODE_LINK, objectId } from "./git/objects.ts";
 import { ownHttp } from "./git/own.ts";
 import { parsePack } from "./git/pack.ts";
-import { fetchPack, type Remote, remoteOf } from "./git/protocol.ts";
+import { fetchPack, lsRefs, type Remote, remoteOf } from "./git/protocol.ts";
+import { Repository, type RepositoryOptions } from "./git/repository.ts";
 import {
   CancelledError,
   type Choice,
   type Conflict,
   conflictsOf,
   type LocalChange,
+  type LocalChanges,
   localChanges,
   type Progress,
   resolve,
@@ -23,31 +25,61 @@ import {
   type SyncResult,
   type Version,
 } from "./git/sync.ts";
-import { type Computer, computerOf } from "./platform/computer.ts";
-import { ObsidianFs, obsidianHttp } from "./platform/obsidian.ts";
+import { type Computer, computerOf, type GitProgram } from "./platform/computer.ts";
+import { ObsidianFs } from "./platform/files.ts";
+import { mergeLarge } from "./platform/large.ts";
+import { obsidianHttp } from "./platform/obsidian.ts";
 import { PluginPause } from "./platform/plugins.ts";
+import { OtherWindowError, type Windows } from "./platform/windows.ts";
 import { AskModal } from "./ui/ask.ts";
 import { ConfirmModal } from "./ui/confirm.ts";
 import { DiffModal } from "./ui/diff.ts";
 import { conflictCopies, isCopy, type Report, SyncView, VIEW_TYPE } from "./ui/report.ts";
 import { SettingsTab } from "./ui/settings.ts";
 import { DEFAULTS, type DeviceState, type Last, readStored, type Settings, SETTINGS_KEY, STATE_KEY } from "./ui/stored.ts";
-import { ago, concerns, explain, files, gitAddress, headline, list, notes, progressText, restart, withGit, worthAsking } from "./ui/words.ts";
+import { ago, concerns, explain, files, gitAddress, headline, list, notes, progressText, restart, sameAddress, withGit, worthAsking } from "./ui/words.ts";
 
 const MB = 1024 * 1024;
 /** Where the plugin keeps the commits, the folders and what it last agreed on */
 const STORE_DIR = ".piecemeal";
 /** About how much content one request asks for or sends */
 const BATCH_BYTES = 4 * MB;
-/** How many contents of the repository are kept in mind for comparisons that are opened again */
+/** The same for a computer, which has more to hold it with */
+const COMPUTER_BATCH_BYTES = 32 * MB;
+/** How many contents of the repository are kept in mind for comparisons that are opened again, and how large one is at most */
 const KEPT_CONTENTS = 8;
+const KEPT_BYTES = 5 * MB;
+
+/** Said of a comparison where a link is one of the two */
+const OF_A_LINK = " It is a link, and what stands here is where it points.";
+
+/** What a sync is told beside what the plugin tells it always */
+type Asked = Pick<SyncOptions, "dropLocal" | "keepHere" | "beforeWrite" | "onProgress" | "confirm">;
+
+/** How the vault is synced: by the plugin itself, or by the git of this computer in the repository that the vault is. */
+interface Way {
+  fs: VerifiedFs;
+  sync(asked: Asked): Promise<SyncResult>;
+  localChanges(): Promise<LocalChanges>;
+  conflicts(): Promise<Conflict[]>;
+  resolve(choices: Map<string, Choice>, beforeWrite: SyncOptions["beforeWrite"]): Promise<void>;
+  revert(changes: LocalChange[], beforeWrite: SyncOptions["beforeWrite"]): Promise<{ reverted: string[]; left: string[] }>;
+  /** What the repository holds of files, by the ids of the contents */
+  contents(files: { path: string; oid: string }[]): Promise<Map<string, Uint8Array>>;
+  /** The branches of the repository, and the one that it opens with */
+  branches(): Promise<{ names: string[]; opensWith?: string }>;
+}
 
 export default class PiecemealGitPlugin extends Plugin {
   /** What a person gave in the settings of this device */
   config: Settings = { ...DEFAULTS };
   /** What git on this computer says about the vault. Null where there is no such thing, as on a phone. */
   git: GitSettings | null = null;
-  private computer: Computer | null = null;
+  computer: Computer | null = null;
+  /** The windows that have the folder of this vault open, this one among them. Null on a phone, which has one. */
+  private windows: Promise<Windows> | null = null;
+  /** The git program of this computer. Null where there is none, and where the vault is no git repository. */
+  program: GitProgram | null = null;
   /** How the last sync went, or null if there has been none */
   last: Last | null = null;
   /** What the last sync did, file by file. Known until Obsidian closes. */
@@ -103,6 +135,12 @@ export default class PiecemealGitPlugin extends Plugin {
     this.last = stored.state.last;
     this.panelPlaced = stored.state.panelPlaced;
     this.computer = computerOf(this.app);
+    this.windows = this.computer?.windows((path) => this.saveOwnEditors(path)) ?? null;
+    // Who waits for it is told if it fails
+    this.windows?.catch(() => undefined);
+    this.register(() => {
+      this.windows?.then((windows) => windows.close()).catch(() => undefined);
+    });
     this.addSettingTab(new SettingsTab(this.app, this));
     this.schedule();
     this.registerView(VIEW_TYPE, (leaf) => new SyncView(leaf, this));
@@ -194,6 +232,7 @@ export default class PiecemealGitPlugin extends Plugin {
   async readGit(): Promise<void> {
     try {
       this.git = (await this.computer?.gitSettings()) ?? null;
+      this.program = this.git === null ? null : ((await this.computer?.gitProgram()) ?? null);
     } catch (error) {
       // What was read before holds on
       console.error("piecemeal-git: the settings of git could not be read", error);
@@ -203,6 +242,22 @@ export default class PiecemealGitPlugin extends Plugin {
   /** The settings that count: what a person gave, and what git says where nothing was given. */
   get used(): Settings {
     return withGit(this.config, this.git);
+  }
+
+  /**
+   * True where git does the work: this vault is a git repository on a
+   * computer with git, and the repository that it is synced with is the one
+   * that git knows. What the plugin did by itself there would look to git
+   * like changes of the person.
+   */
+  get byGit(): boolean {
+    const { git, program, config } = this;
+    return program !== null && git?.address !== undefined && (config.url === "" || sameAddress(config.url, gitAddress(git)));
+  }
+
+  /** True if it is known what to sync with. Git can know an address that is none for the plugin, such as a folder. */
+  get hasRepository(): boolean {
+    return this.used.url !== "" || this.byGit;
   }
 
   /** How git on this computer reaches the repository that its settings name. Null where there is no such repository. */
@@ -223,7 +278,7 @@ export default class PiecemealGitPlugin extends Plugin {
     const { url, tokenSecret } = this.used;
     const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
     // A token is for HTTPS, and is of no use for an address that only ssh knows
-    const way = url !== gitAddress(this.git) || (token !== undefined && /^https?:/.test(url)) ? null : this.gitWay();
+    const way = !sameAddress(url, gitAddress(this.git)) || (token !== undefined && /^https?:/.test(url)) ? null : this.gitWay();
     return way === null ? { remote: remoteOf(url, token), http: obsidianHttp, token, asGit: false } : { ...way, asGit: true };
   }
 
@@ -348,7 +403,7 @@ export default class PiecemealGitPlugin extends Plugin {
     let words = "Not synced yet";
     if (this.running) {
       words = this.progress === null ? "Syncing…" : progressText(this.progress);
-    } else if (this.used.url === "") {
+    } else if (!this.hasRepository) {
       words = "No repository yet";
     } else if (this.conflicts.length > 0) {
       icon = "alert-circle";
@@ -431,64 +486,166 @@ export default class PiecemealGitPlugin extends Plugin {
     );
   }
 
-  /**
-   * What a sync and a look at the vault are told alike: where the vault and
-   * the repository are, who the commits are by, and what is left out.
-   */
-  private common(): { fs: VerifiedFs; options: SyncOptions } {
-    const { branch, authorName, authorEmail, device, maxFileMB, mergeText, trimNotes } = this.used;
-    const { remote, http, token, asGit } = this.connection();
-    const fs = new VerifiedFs(
-      new ObsidianFs(
-        this.app.vault.adapter,
-        // A file that the remote removed goes where Obsidian puts the files that a person deletes
-        async (path) => {
-          const file = this.app.vault.getAbstractFileByPath(path);
-          if (!(file instanceof TFile)) {
-            return false;
-          }
-          await this.app.fileManager.trashFile(file);
-          return true;
-        },
-        // Obsidian keeps the size and time of every note in mind, which saves a look at the disk for each
-        (path) => {
-          const file = this.app.vault.getAbstractFileByPath(path);
-          return file instanceof TFile ? { size: file.stat.size, mtime: file.stat.mtime } : null;
-        },
-      ),
+  /** The files of the vault, as every way to sync has them. */
+  private vaultFiles(): VerifiedFs {
+    const files = new ObsidianFs(
+      this.app.vault.adapter,
+      // A file that the remote removed goes where Obsidian puts the files that a person deletes
+      async (path) => {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (!(file instanceof TFile)) {
+          return false;
+        }
+        await this.app.fileManager.trashFile(file);
+        return true;
+      },
+      // Obsidian keeps the size and time of every note in mind, which saves a look at the disk for each
+      (path) => {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        return file instanceof TFile ? { size: file.stat.size, mtime: file.stat.mtime } : null;
+      },
     );
-    // What GitHub offers beside git wants a token
-    const github = asGit ? null : parseGitHub(remote.url);
+    return new VerifiedFs(this.computer === null ? files : this.computer.linkSafe(files, async () => ((await (await this.windows)?.others()) ?? 0) > 0));
+  }
+
+  /** What both ways to sync are told alike: what is left out, and what the commits say. */
+  private common(): Pick<SyncOptions, "exclude" | "message" | "composeNames" | "mergeText" | "flush" | "wait"> {
+    const { device, mergeText } = this.used;
     const { configDir } = this.app.vault;
     // What stays on the device: the settings of this plugin, the trash of Obsidian, and the files in
     // which Obsidian keeps what is open on this device, which change whenever a note is opened
     const own = new Set([`${configDir}/plugins/${this.manifest.id}/data.json`, `${configDir}/workspace.json`, `${configDir}/workspace-mobile.json`]);
     const from = device !== "" ? device : Platform.isTablet ? "a tablet" : Platform.isMobile ? "a phone" : "a computer";
     return {
+      exclude: (path) => own.has(path) || [".trash", STORE_DIR].some((dir) => path === dir || path.startsWith(`${dir}/`)),
+      message: () => `Sync from ${from}`,
+      // An iPhone, an iPad and a Mac keep the letters of a name like "한글.md" in parts
+      composeNames: Platform.isIosApp || Platform.isMacOS,
+      mergeText,
+      flush: (path) => this.saveEditors(path),
+      wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+    };
+  }
+
+  /** How the vault is synced now. */
+  private way(): Way {
+    const { computer, program } = this;
+    return this.byGit && computer !== null && program !== null ? this.wayOfGit(computer, program) : this.wayOfPlugin();
+  }
+
+  /** The plugin does the work, with what it keeps in a folder of the vault. */
+  private wayOfPlugin(): Way {
+    const { branch, authorName, authorEmail, maxFileMB, trimNotes } = this.used;
+    const { remote, http, token, asGit } = this.connection();
+    const fs = this.vaultFiles();
+    // What GitHub offers beside git wants a token
+    const github = asGit ? null : parseGitHub(remote.url);
+    const options: SyncOptions = {
+      ...this.common(),
       fs,
-      options: {
-        fs,
-        http,
-        remote,
-        branch: branch === "" ? undefined : branch,
-        storeDir: STORE_DIR,
-        exclude: (path) => own.has(path) || path === ".trash" || path.startsWith(".trash/"),
-        author: {
-          name: authorName !== "" ? authorName : "piecemeal-git",
-          email: authorEmail !== "" ? authorEmail : "piecemeal-git@users.noreply.github.com",
-        },
-        message: () => `Sync from ${from}`,
-        // An iPhone, an iPad and a Mac keep the letters of a name like "한글.md" in parts
-        composeNames: Platform.isIosApp || Platform.isMacOS,
-        mergeText,
-        trimNotes,
-        maxFileBytes: maxFileMB * MB,
-        batchBytes: BATCH_BYTES,
-        wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
-        sizes: github === null ? undefined : githubSizes(obsidianHttp, github, token),
-        largeBlob: github === null ? undefined : githubLargeBlob(obsidianHttp, fs, github, token, BATCH_BYTES),
+      http,
+      remote,
+      branch: branch === "" ? undefined : branch,
+      storeDir: STORE_DIR,
+      author: {
+        name: authorName !== "" ? authorName : "piecemeal-git",
+        email: authorEmail !== "" ? authorEmail : "piecemeal-git@users.noreply.github.com",
+      },
+      trimNotes,
+      // The size of a file is a choice of a person on a phone, which has little to hold one with
+      ...(this.computer === null
+        ? { maxFileBytes: maxFileMB * MB, batchBytes: BATCH_BYTES }
+        : { maxFileBytes: this.computer.largestFile, batchBytes: COMPUTER_BATCH_BYTES, wholeBytes: BATCH_BYTES, leaveLarge: true, merge: mergeLarge, apart: this.computer.apart }),
+      sizes: github === null ? undefined : githubSizes(obsidianHttp, github, token),
+      largeBlob: github === null ? undefined : githubLargeBlob(obsidianHttp, fs, github, token, BATCH_BYTES),
+    };
+    return {
+      fs,
+      sync: (asked) => sync({ ...options, ...asked }),
+      localChanges: () => localChanges(options),
+      conflicts: () => conflictsOf(options),
+      resolve: (choices, beforeWrite) => resolve({ ...options, beforeWrite }, choices),
+      revert: (changes, beforeWrite) => revert({ ...options, beforeWrite }, changes),
+      contents: async (files) => {
+        const pack = await fetchPack(http, remote, { wants: [...new Set(files.map(({ oid }) => oid))] });
+        return new Map((await parsePack(pack, undefined, options.apart)).filter(({ type }) => type === "blob").map(({ oid, data }) => [oid, data]));
+      },
+      branches: async () => {
+        const { heads, head } = await lsRefs(http, remote);
+        const nameOf = (ref: string): string => ref.slice("refs/heads/".length);
+        return { names: [...heads.keys()].map(nameOf), opensWith: head === undefined ? undefined : nameOf(head) };
       },
     };
+  }
+
+  /** Git does the work, in the repository that the vault is. */
+  private wayOfGit({ disk, dir, ssh }: Computer, { git, version }: GitProgram): Way {
+    const { url, tokenSecret } = this.used;
+    const fs = this.vaultFiles();
+    const token = tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret);
+    const remote = remoteOf(url, token ?? undefined);
+    const repository = (more: Partial<RepositoryOptions> = {}): Repository =>
+      new Repository({
+        ...this.common(),
+        git,
+        version,
+        disk,
+        dir,
+        fs,
+        ssh,
+        // What git says itself needs no telling
+        branch: this.config.branch === "" ? undefined : this.config.branch,
+        author: { name: this.config.authorName, email: this.config.authorEmail },
+        login:
+          token !== null && token !== "" && /^https?:/.test(url)
+            ? { url: remote.url, username: remote.username ?? "x-access-token", password: token }
+            : undefined,
+        before: { dir: STORE_DIR, url: remote.url },
+        ...more,
+      });
+    return {
+      fs,
+      sync: (asked) => repository(asked).sync(),
+      localChanges: () => repository().localChanges(),
+      conflicts: () => repository().conflicts(),
+      resolve: (choices, beforeWrite) => repository({ beforeWrite }).resolve(choices),
+      revert: (changes, beforeWrite) => repository({ beforeWrite }).revert(changes),
+      contents: async (files) => {
+        const found = new Map<string, Uint8Array>();
+        for (const { path, oid } of files) {
+          found.set(oid, await repository().content(path, oid));
+        }
+        return found;
+      },
+      branches: () => repository().branches(),
+    };
+  }
+
+  /**
+   * Has the editors write what they did not write yet, which they do a
+   * moment after the last key. Else a file would be taken for one that holds
+   * less than the person sees, and what came for it would be written over.
+   * The other windows that have the folder open do so too.
+   * @param path the one file that it is about, or without it every open one
+   */
+  private async saveEditors(path?: string): Promise<void> {
+    await Promise.all([this.saveOwnEditors(path), this.windows?.then((windows) => windows.saveOthers(path))]);
+  }
+
+  /** The same for the editors of this window only. */
+  private async saveOwnEditors(path?: string): Promise<void> {
+    const saving: Promise<void>[] = [];
+    this.app.workspace.iterateAllLeaves(({ view }) => {
+      if (view instanceof TextFileView && view.file !== null && (path === undefined || view.file.path === path)) {
+        saving.push(view.save());
+      }
+    });
+    await Promise.all(saving);
+  }
+
+  /** The branches of the repository, for a person who wants to know whether it can be reached. */
+  branches(): Promise<{ names: string[]; opensWith?: string }> {
+    return this.way().branches();
   }
 
   /**
@@ -497,13 +654,13 @@ export default class PiecemealGitPlugin extends Plugin {
    * looked at, and looks again by itself when it ends.
    */
   async look(): Promise<void> {
-    if (this.running || this.looking || this.used.url === "") {
+    if (this.running || this.looking || !this.hasRepository) {
       return;
     }
     this.looking = true;
     this.stale = false;
     try {
-      const local = await localChanges(this.common().options);
+      const local = await this.way().localChanges();
       this.changes = local.synced ? local.changes : null;
     } catch (error) {
       console.error("piecemeal-git: the vault could not be looked at", error);
@@ -551,32 +708,33 @@ export default class PiecemealGitPlugin extends Plugin {
   looked = false;
 
   /**
-   * Contents of the repository by their ids. The device keeps no contents of
-   * its own, so the repository is asked, for all that are not kept in mind
-   * in one request. The last few are kept, for a comparison that is opened again.
+   * Contents of the repository by their ids, for files that hold or held
+   * them. Where the device keeps no contents of its own the server is asked,
+   * for all that are not kept in mind in one request. The last few are kept,
+   * for a comparison that is opened again.
    */
-  private async fromRepository(oids: string[]): Promise<Map<string, Uint8Array>> {
+  private async fromRepository(files: { path: string; oid: string }[]): Promise<Map<string, Uint8Array>> {
     const found = new Map<string, Uint8Array>();
-    const missing = new Set<string>();
-    for (const oid of oids) {
-      const kept = this.contents.get(oid);
+    const missing: { path: string; oid: string }[] = [];
+    for (const file of files) {
+      const kept = this.contents.get(file.oid);
       if (kept === undefined) {
-        missing.add(oid);
+        missing.push(file);
       } else {
-        found.set(oid, kept);
+        found.set(file.oid, kept);
       }
     }
-    if (missing.size > 0) {
-      const { options } = this.common();
-      const pack = await fetchPack(options.http, options.remote, { wants: [...missing] });
-      for (const object of await parsePack(pack)) {
-        if (object.type === "blob" && missing.delete(object.oid)) {
-          found.set(object.oid, object.data);
-          this.contents.set(object.oid, object.data);
+    if (missing.length > 0) {
+      const got = await this.way().contents(missing);
+      for (const { oid } of missing) {
+        const data = got.get(oid);
+        if (data === undefined) {
+          throw new Error("The server did not send the file as it was.");
         }
-      }
-      if (missing.size > 0) {
-        throw new Error("The server did not send the file as it was.");
+        found.set(oid, data);
+        if (data.length <= KEPT_BYTES) {
+          this.contents.set(oid, data);
+        }
       }
       for (const oid of this.contents.keys()) {
         if (this.contents.size <= KEPT_CONTENTS) {
@@ -588,25 +746,32 @@ export default class PiecemealGitPlugin extends Plugin {
     return found;
   }
 
-  /** What a file of the vault holds now, or null if it is not there. */
+  /** What a file of the vault holds now, or null if it is not there. A link holds where it points, as it does in the repository. */
   private async contentNow(path: string): Promise<Uint8Array | null> {
-    return this.common().fs.read(path);
+    const target = await this.linkNow(path);
+    return target === null ? this.vaultFiles().read(path) : new TextEncoder().encode(target);
+  }
+
+  /** Where a link of the vault points, or null for what is none. */
+  private async linkNow(path: string): Promise<string | null> {
+    return (await this.vaultFiles().links?.read(path)) ?? null;
   }
 
   /** Shows what changed in a file since the last sync, with what takes the change back: all of it, or some of it. */
-  openDiff(change: LocalChange): void {
+  async openDiff(change: LocalChange): Promise<void> {
     const nothing = new Uint8Array(0);
+    const isLink = change.before?.mode === MODE_LINK || (await this.linkNow(change.path)) !== null;
     new DiffModal(this.app, {
       title: change.path,
-      what: change.kind === "new" ? "A new file." : change.kind === "removed" ? "Removed from this vault." : "Changed since the last sync.",
+      what: change.kind === "new" ? "A new file." : change.kind === "removed" ? "Removed from this vault." : `Changed since the last sync.${isLink ? OF_A_LINK : ""}`,
       legend:
-        change.kind === "changed"
+        change.kind === "changed" && !isLink
           ? "− is a line as it was at the last sync, + one as it is now. For each change, what is green is kept. Saving puts that into the file."
           : undefined,
       waiting: change.kind === "new" ? "Reading the file…" : "Asking the repository for the file as it was…",
       beforeSize: change.beforeSize,
       afterSize: change.size,
-      before: async () => (change.before === null ? nothing : (await this.fromRepository([change.before.oid])).get(change.before.oid)!),
+      before: async () => (change.before === null ? nothing : (await this.fromRepository([{ path: change.path, oid: change.before.oid }])).get(change.before.oid)!),
       after: async () => (change.kind === "removed" ? nothing : ((await this.contentNow(change.path)) ?? nothing)),
       actions: [
         {
@@ -617,13 +782,13 @@ export default class PiecemealGitPlugin extends Plugin {
         },
       ],
       choose:
-        change.kind === "changed"
+        change.kind === "changed" && !isLink
           ? {
               before: "As it was",
               after: "Mine",
               start: 1,
               save: async (text) => {
-                if (!(await this.put(change.path, new TextEncoder().encode(text)))) {
+                if (!(await this.put(change.path, text))) {
                   return false;
                 }
                 new Notice(`${change.path} holds what you chose. What it held went where Obsidian puts files that you delete.`);
@@ -654,12 +819,12 @@ export default class PiecemealGitPlugin extends Plugin {
           now = data;
         }
       }
-      const wanted: string[] = [];
+      const wanted: { path: string; oid: string }[] = [];
       if (before !== null) {
-        wanted.push(before.oid);
+        wanted.push({ path, oid: before.oid });
       }
       if (after !== null && now === null) {
-        wanted.push(after.oid);
+        wanted.push({ path, oid: after.oid });
       }
       const got = wanted.length === 0 ? new Map<string, Uint8Array>() : await this.fromRepository(wanted);
       return {
@@ -699,6 +864,11 @@ export default class PiecemealGitPlugin extends Plugin {
     return new PluginPause(this.app, this.manifest.id, this.app.vault.configDir);
   }
 
+  /** Does what writes files of the vault once no other window does that has the same folder open. */
+  private async inTurn<T>(job: () => Promise<T>): Promise<T> {
+    return this.windows === null ? job() : (await this.windows).inTurn(job);
+  }
+
   /** Does what writes files of the vault while no sync runs, and lets none start before it is done. Says so and returns false where that cannot be now. */
   private async alone(write: () => Promise<boolean>): Promise<boolean> {
     if (this.running || this.writing) {
@@ -707,17 +877,32 @@ export default class PiecemealGitPlugin extends Plugin {
     }
     this.writing = true;
     try {
-      return await write();
+      return await this.inTurn(write);
+    } catch (error) {
+      if (!(error instanceof OtherWindowError)) {
+        throw error;
+      }
+      new Notice(error.message);
+      return false;
     } finally {
       this.writing = false;
     }
   }
 
+  /** What is done before files that a person chose about give way: what they hold, up to the last key, goes where it can be had back. */
+  private beforeWrite(pause: PluginPause): (paths: string[]) => Promise<void> {
+    return async (paths) => {
+      await this.saveEditors();
+      await pause.pause(paths);
+    };
+  }
+
   /** Writes a file of the vault in place of what it holds. What it held goes where Obsidian puts files that are deleted, where it has a place for it. */
   private put(path: string, data: Uint8Array): Promise<boolean> {
     return this.alone(async () => {
-      const { fs } = this.common();
+      const fs = this.vaultFiles();
       const pause = this.pause();
+      await this.saveEditors(path);
       await pause.pause([path]);
       try {
         if ((await fs.stat(path)) !== null) {
@@ -769,7 +954,7 @@ export default class PiecemealGitPlugin extends Plugin {
     this.revertFailed = null;
     const pause = this.pause();
     try {
-      const { reverted, left } = await revert({ ...this.common().options, beforeWrite: pause.pause }, changes);
+      const { reverted, left } = await this.way().revert(changes, this.beforeWrite(pause));
       const said = [`Reverted ${reverted.length === 1 ? reverted[0] : `${reverted.length} files`}.`];
       if (left.length > 0) {
         said.push(`Left as it is, too large to be had back in one piece: ${list(left)}.`);
@@ -828,7 +1013,7 @@ export default class PiecemealGitPlugin extends Plugin {
         after: "The copy's",
         start: 0,
         save: async (text) => {
-          const taken = await this.takeCopy(copy, original, new TextEncoder().encode(text).buffer);
+          const taken = await this.takeCopy(copy, original, new Uint8Array(text).buffer);
           if (taken) {
             new Notice(`${original} holds what you chose, and the copy is gone. The next sync sends it.`);
           }
@@ -849,6 +1034,12 @@ export default class PiecemealGitPlugin extends Plugin {
    * @param put what to put there in place of what the copy holds: the text that was made of the two
    */
   async takeCopy(copy: TFile, original: string, put?: ArrayBuffer): Promise<boolean> {
+    for (const path of [copy.path, original]) {
+      if ((await this.linkNow(path)) !== null) {
+        new Notice(`${path} is a link. Put the two together by hand: what it points to is not written into.`);
+        return false;
+      }
+    }
     const data = put ?? (await this.app.vault.readBinary(copy));
     const now = this.app.vault.getAbstractFileByPath(original);
     if (now instanceof TFile) {
@@ -866,11 +1057,11 @@ export default class PiecemealGitPlugin extends Plugin {
 
   /** Reads which files the sync waits for, and shows it. Only the vault is asked. */
   async loadConflicts(): Promise<void> {
-    if (this.used.url === "") {
+    if (!this.hasRepository) {
       this.conflicts = [];
     } else {
       try {
-        this.conflicts = await conflictsOf(this.common().options);
+        this.conflicts = await this.way().conflicts();
       } catch (error) {
         console.error("piecemeal-git: what the sync waits for could not be read", error);
       }
@@ -884,18 +1075,21 @@ export default class PiecemealGitPlugin extends Plugin {
    * one of the repository, which is asked for, and the one of this vault.
    * What settles the file is under the comparison.
    */
-  openConflict(conflict: Conflict): void {
+  async openConflict(conflict: Conflict): Promise<void> {
     const { path, theirs } = conflict;
+    const isLink = theirs.mode === MODE_LINK || (await this.linkNow(path)) !== null;
     const file = this.app.vault.getAbstractFileByPath(path);
     const nothing = new Uint8Array(0);
     new DiffModal(this.app, {
       title: path,
-      what: "Changed on both sides: the version of the repository, and yours.",
-      legend: "− is a line of the repository's version, + one of yours. For each change, what is green is kept. Saving puts that into the file, and the sync goes on with it.",
+      what: `Changed on both sides: the version of the repository, and yours.${isLink ? OF_A_LINK : ""}`,
+      legend: isLink
+        ? undefined
+        : "− is a line of the repository's version, + one of yours. For each change, what is green is kept. Saving puts that into the file, and the sync goes on with it.",
       waiting: "Asking the repository for its version…",
       beforeSize: conflict.theirsSize,
       afterSize: file instanceof TFile ? file.stat.size : null,
-      before: async () => (await this.fromRepository([theirs.oid])).get(theirs.oid)!,
+      before: async () => (await this.fromRepository([{ path, oid: theirs.oid }])).get(theirs.oid)!,
       after: async () => (await this.contentNow(path)) ?? nothing,
       actions: [
         {
@@ -911,12 +1105,14 @@ export default class PiecemealGitPlugin extends Plugin {
           },
         },
       ],
-      choose: {
-        before: "Repository's",
-        after: "Mine",
-        start: 0,
-        save: (text) => this.settle(path, new TextEncoder().encode(text)),
-      },
+      choose: isLink
+        ? undefined
+        : {
+            before: "Repository's",
+            after: "Mine",
+            start: 0,
+            save: (text) => this.settle(path, text),
+          },
     }).open();
   }
 
@@ -970,7 +1166,7 @@ export default class PiecemealGitPlugin extends Plugin {
     return this.alone(async () => {
       const pause = this.pause();
       try {
-        await resolve({ ...this.common().options, beforeWrite: pause.pause }, choices);
+        await this.way().resolve(choices, this.beforeWrite(pause));
         return true;
       } catch (error) {
         console.error("piecemeal-git: files could not be settled", error);
@@ -1029,7 +1225,7 @@ export default class PiecemealGitPlugin extends Plugin {
       }
       return null;
     }
-    if (this.used.url === "") {
+    if (!this.hasRepository) {
       if (!unasked) {
         new Notice("Give the address of the repository first.");
         this.openSettings();
@@ -1048,49 +1244,55 @@ export default class PiecemealGitPlugin extends Plugin {
     const pause = this.pause();
     try {
       await this.readGit();
-      const { fs, options } = this.common();
       const { dropLocal, dropPaths } = this.config;
       const { configDir } = this.app.vault;
-      const result = await sync({
-        ...options,
-        dropLocal: dropLocal ? droppedPaths(dropPaths) : undefined,
-        // Without this plugin, and the list that turns it on, there would be no next sync
-        keepHere: (path) => path === `${configDir}/community-plugins.json` || path.startsWith(`${configDir}/plugins/${this.manifest.id}/`),
-        beforeWrite: pause.pause,
-        onProgress: (progress) => {
-          this.progress = progress;
-          // Told for every file. What is shown follows a few times a second, which is all that an eye takes in.
-          const now = Date.now();
-          if (now - shownAt >= 150 || progress.done === 0 || progress.done === progress.total) {
-            shownAt = now;
-            waiting?.setMessage(progressText(progress));
-            this.refresh();
-          }
-        },
-        confirm: async (plan) => {
-          if (!worthAsking(plan)) {
-            return true;
-          }
-          if (unasked) {
-            held = true;
-            return false;
-          }
-          waiting?.hide();
-          const go = await new ConfirmModal(this.app, plan).ask();
-          if (go) {
-            waiting = new Notice("Syncing…", 0);
-          }
-          return go;
-        },
-      }).finally(() => pause.resume());
-      this.rewritten += fs.rewritten;
+      const { result, rewritten } = await this.inTurn(async () => {
+        const way = this.way();
+        try {
+          const result = await way.sync({
+            dropLocal: dropLocal ? droppedPaths(dropPaths) : undefined,
+            // Without this plugin, and the list that turns it on, there would be no next sync
+            keepHere: (path) => path === `${configDir}/community-plugins.json` || path.startsWith(`${configDir}/plugins/${this.manifest.id}/`),
+            beforeWrite: pause.pause,
+            onProgress: (progress) => {
+              this.progress = progress;
+              // Told for every file. What is shown follows a few times a second, which is all that an eye takes in.
+              const now = Date.now();
+              if (now - shownAt >= 150 || progress.done === 0 || progress.done === progress.total) {
+                shownAt = now;
+                waiting?.setMessage(progressText(progress));
+                this.refresh();
+              }
+            },
+            confirm: async (plan) => {
+              if (!worthAsking(plan)) {
+                return true;
+              }
+              if (unasked) {
+                held = true;
+                return false;
+              }
+              waiting?.hide();
+              const go = await new ConfirmModal(this.app, plan).ask();
+              if (go) {
+                waiting = new Notice("Syncing…", 0);
+              }
+              return go;
+            },
+          });
+          return { result, rewritten: way.fs.rewritten };
+        } finally {
+          await pause.resume();
+        }
+      });
+      this.rewritten += rewritten;
       this.lastResult = result;
       // What waits is read where something waits or did: a sync that found nothing of the kind wrote nothing of it
       if (result.conflicts.length > 0 || this.conflicts.length > 0) {
         await this.loadConflicts();
       }
       // A file that stays as it is because the version of the repository is too large to come can be one that was changed here
-      if (result.conflicts.length === 0 && result.busy.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
+      if (result.conflicts.length === 0 && result.busy.length === 0 && result.refused.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
         // All that was changed here is sent, so there is nothing left that differs: known without a look at the vault
         this.changes = [];
         this.looked = true;
@@ -1110,7 +1312,7 @@ export default class PiecemealGitPlugin extends Plugin {
       this.failedUnasked = false;
       waiting?.hide();
       // A sync that started by itself and found the same files waiting as the one before it says nothing more of them
-      const waitingFor = result.conflicts.join("\n");
+      const waitingFor = [...result.conflicts, ...result.refused].join("\n");
       const toldBefore = unasked && waitingFor !== "" && waitingFor === this.toldWaiting && result.downloaded.length + result.uploaded.length === 0;
       this.toldWaiting = waitingFor;
       if (!toldBefore) {
@@ -1122,11 +1324,15 @@ export default class PiecemealGitPlugin extends Plugin {
       if (error instanceof CancelledError) {
         if (held && !this.failedUnasked) {
           new Notice(
-            "A sync was held back: it is about to remove many files, or it is the first one with this repository. Start the sync yourself to see what it is about to do.",
+            "A sync was held back: it is about to remove many files, a part of your changes is staged with git, or it is the first one with this repository. Start the sync yourself to see what it is about to do.",
             0,
           );
         }
         this.failedUnasked = held;
+        return null;
+      }
+      if (unasked && error instanceof OtherWindowError) {
+        // The other one syncs the same files, and says what there is to say
         return null;
       }
       console.error("piecemeal-git: the sync failed", error);

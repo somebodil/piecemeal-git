@@ -1,5 +1,6 @@
 import { type App, ButtonComponent, Modal, Platform } from "obsidian";
 import { chosenText, diffCounts, type DiffRow, diffRows, diffText, sameRows, type TextDiff } from "../git/merge.ts";
+import { diffLarge } from "../platform/large.ts";
 import { explain } from "./words.ts";
 
 /** Two versions of a file to compare, and what to say about them. */
@@ -31,12 +32,16 @@ export interface Comparison {
     /** Which version every change starts with: 0 for the one before, 1 for the one after */
     start: 0 | 1;
     /** False if it could not be saved now. The dialog stays then, with what was chosen. */
-    save: (text: string) => Promise<boolean>;
+    save: (text: Uint8Array) => Promise<boolean>;
   };
 }
 
-/** A file larger than this, as it was or as it is, is not compared */
+/** A file larger than this, as it was or as it is, is not compared on a phone or a tablet. A computer compares any, apart from the app. */
 const DIFF_MAX_BYTES = 5 * 1024 * 1024;
+/** So much of the start of a file tells whether it is a text, as it does for git */
+const TEXT_START = 8000;
+/** A line longer than this is shown cut off: the app would stand still while it lays it out */
+const LONGEST_LINE = 5000;
 /** How many rows are drawn at a time. The next ones are drawn when the end of these comes near. */
 const ROWS_AT_A_TIME = 200;
 /** How many lines a fold shows when it is opened. A longer one keeps the rest folded. */
@@ -97,17 +102,26 @@ export class DiffModal extends Modal {
 
   private async load(): Promise<void> {
     const { what } = this.comparison;
-    if ((this.comparison.afterSize ?? 0) > DIFF_MAX_BYTES || (this.comparison.beforeSize ?? 0) > DIFF_MAX_BYTES) {
+    const most = Platform.isDesktopApp ? Infinity : DIFF_MAX_BYTES;
+    if ((this.comparison.afterSize ?? 0) > most || (this.comparison.beforeSize ?? 0) > most) {
       this.say(`${what} Diff not supported: the file is larger than 5 MB.`);
       return;
     }
     this.say(this.comparison.waiting, "piecemeal-git-note", false);
     let before: Uint8Array;
     let after: Uint8Array;
+    let diffed: TextDiff | null = null;
     try {
-      // What is on the device is read first: without it there is nothing to ask the repository for
+      // What is on the device is read first: without it, or where it is no text, there is nothing to ask the repository for
       after = await this.comparison.after();
+      if (this.open_ && after.subarray(0, TEXT_START).includes(0)) {
+        this.sayNoText();
+        return;
+      }
       before = await this.comparison.before();
+      if (this.open_ && before.length <= most && after.length <= most) {
+        diffed = Platform.isDesktopApp ? await diffLarge(before, after) : diffText(before, after);
+      }
     } catch (error) {
       if (this.open_) {
         this.say(`The two could not be read. ${explain(error)}`, "piecemeal-git-failed-text");
@@ -117,13 +131,12 @@ export class DiffModal extends Modal {
     if (!this.open_) {
       return;
     }
-    if (before.length > DIFF_MAX_BYTES || after.length > DIFF_MAX_BYTES) {
+    if (before.length > most || after.length > most) {
       this.say(`${what} Diff not supported: the file is larger than 5 MB.`);
       return;
     }
-    const diffed = diffText(before, after);
     if (diffed === null) {
-      this.say(`${what} Diff not supported: the file is not a text, or has too many lines.`);
+      this.sayNoText();
       return;
     }
     if (diffed.changes.length === 0) {
@@ -131,6 +144,10 @@ export class DiffModal extends Modal {
       return;
     }
     this.draw(diffed);
+  }
+
+  private sayNoText(): void {
+    this.say(`${this.comparison.what} Diff not supported: the file is not a text${Platform.isDesktopApp ? "" : ", or has too many lines"}.`);
   }
 
   private draw(diffed: TextDiff): void {
@@ -271,6 +288,7 @@ export class DiffModal extends Modal {
     }
     el.createSpan({ cls: "piecemeal-git-diff-sign", text: row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " " });
     // Without the end of the line: the row is the line
-    el.createSpan({ cls: "piecemeal-git-diff-text", text: row.text.replace(/\r?\n$/, "") });
+    const text = row.text.replace(/\r?\n$/, "");
+    el.createSpan({ cls: "piecemeal-git-diff-text", text: text.length <= LONGEST_LINE ? text : `${text.slice(0, LONGEST_LINE)}… (${text.length - LONGEST_LINE} more letters)` });
   }
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { decode, encode } from "./bytes.ts";
-import { chosenText, diffCounts, type DiffRow, diffRows, diffText, isText, merge3, sameRows } from "./merge.ts";
+import { chosenText, diffCounts, type DiffRow, diffRows, diffText, isText, type Lines, merge3, sameRows } from "./merge.ts";
 
 function merged(base: string, ours: string, theirs: string): string | null {
   const out = merge3(encode(base), encode(ours), encode(theirs));
@@ -105,9 +105,31 @@ describe("merge3", () => {
   });
 });
 
+const chosen = (...args: Parameters<typeof chosenText>): string => decode(chosenText(...args));
+
+describe("texts of any length", () => {
+  const long = (change: (i: number) => string | null): Uint8Array =>
+    encode(Array.from({ length: 250_000 }, (_, i) => change(i) ?? `line ${i} of a long text\n`).join(""));
+
+  it("are put together and compared only where that is asked for", () => {
+    // Far more changes than are looked through in one piece
+    const base = long(() => null);
+    const ours = long((i) => (i % 20 === 3 ? `ours ${i}\n` : null));
+    const theirs = long((i) => (i % 20 === 13 ? `theirs ${i}\n` : null));
+    assert.equal(merge3(base, ours, theirs), null);
+    assert.equal(diffText(base, ours), null);
+    assert.equal(isText(base), false);
+    assert.equal(isText(base, true), true);
+    const both = long((i) => (i % 20 === 3 ? `ours ${i}\n` : i % 20 === 13 ? `theirs ${i}\n` : null));
+    assert.ok(Buffer.from(merge3(base, ours, theirs, true)!).equals(both));
+    assert.deepEqual(diffCounts(diffText(base, ours, true)!), { added: 12_500, removed: 12_500 });
+    assert.equal(merge3(base, ours, long((i) => (i === 3 ? "theirs\n" : null)), true), null);
+  });
+});
+
 describe("diffText", () => {
   /** What the rows show of each side, with every fold opened. */
-  const sides = (rows: DiffRow[], before: string[]): { old: string; now: string } => {
+  const sides = (rows: DiffRow[], before: Lines): { old: string; now: string } => {
     let old = "";
     let now = "";
     for (const row of rows) {
@@ -206,8 +228,8 @@ describe("diffText", () => {
       const counts = diffCounts(diffed);
       assert.equal(diffed.before.length - counts.removed + counts.added, diffed.after.length);
       // Every change as the one side has it is that side
-      assert.equal(chosenText(diffed, diffed.changes.map(() => 0)), before);
-      assert.equal(chosenText(diffed, diffed.changes.map(() => 1)), after);
+      assert.equal(chosen(diffed, diffed.changes.map(() => 0)), before);
+      assert.equal(chosen(diffed, diffed.changes.map(() => 1)), after);
     }
   });
 
@@ -234,8 +256,8 @@ describe("diffText", () => {
     assert.equal(diffed.coarse, false);
     assert.ok(diffed.changes.length > 3000, `${diffed.changes.length} changes`);
     assert.deepEqual(diffCounts(diffed), { added: 3000 + 60, removed: 3000 + 61 - 3 });
-    assert.equal(chosenText(diffed, new Uint8Array(diffed.changes.length).fill(1)), after.join(""));
-    assert.equal(chosenText(diffed, new Uint8Array(diffed.changes.length)), before.join(""));
+    assert.equal(chosen(diffed, new Uint8Array(diffed.changes.length).fill(1)), after.join(""));
+    assert.equal(chosen(diffed, new Uint8Array(diffed.changes.length)), before.join(""));
     assert.ok(took < 3000, `it took ${took.toFixed(0)} ms`);
   });
 });
@@ -247,18 +269,18 @@ describe("chosenText", () => {
 
   it("keeps for each change the lines of the side that was chosen, or of both", () => {
     assert.equal(diffed.changes.length, 2);
-    assert.equal(chosenText(diffed, [0, 0]), before);
-    assert.equal(chosenText(diffed, [1, 1]), after);
-    assert.equal(chosenText(diffed, [1, 0]), "one\nTWO\nthree\nfour\nfive\n");
-    assert.equal(chosenText(diffed, [0, 1]), "one\ntwo\nthree\nfour\nFIVE\nsix\n");
-    assert.equal(chosenText(diffed, [2, 2]), "one\ntwo\nTWO\nthree\nfour\nfive\nFIVE\nsix\n");
+    assert.equal(chosen(diffed, [0, 0]), before);
+    assert.equal(chosen(diffed, [1, 1]), after);
+    assert.equal(chosen(diffed, [1, 0]), "one\nTWO\nthree\nfour\nfive\n");
+    assert.equal(chosen(diffed, [0, 1]), "one\ntwo\nthree\nfour\nFIVE\nsix\n");
+    assert.equal(chosen(diffed, [2, 2]), "one\ntwo\nTWO\nthree\nfour\nfive\nFIVE\nsix\n");
   });
 
   it("gives a last line without an end one, when another line comes after it", () => {
     const ends = diffText(encode("one\ntwo"), encode("one\nTWO\r\nthree"))!;
-    assert.equal(chosenText(ends, [0]), "one\ntwo");
-    assert.equal(chosenText(ends, [1]), "one\nTWO\r\nthree");
+    assert.equal(chosen(ends, [0]), "one\ntwo");
+    assert.equal(chosen(ends, [1]), "one\nTWO\r\nthree");
     // The line of the one side is no longer the last one: it ends as the line after it does
-    assert.equal(chosenText(ends, [2]), "one\ntwo\r\nTWO\r\nthree");
+    assert.equal(chosen(ends, [2]), "one\ntwo\r\nTWO\r\nthree");
   });
 });

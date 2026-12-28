@@ -29,7 +29,8 @@ describe("the settings of git", () => {
     home = path.join(base, "home");
     vault = path.join(home, "work", "vault");
     mkdirSync(vault, { recursive: true });
-    git(vault, "init", "-q", "-b", "main");
+    git(vault, "init", "-q");
+    git(vault, "symbolic-ref", "HEAD", "refs/heads/main");
   });
 
   it("reads a file as git does", () => {
