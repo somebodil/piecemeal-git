@@ -1,7 +1,7 @@
 {
   "name": "piecemeal-git",
-  "version": "0.12.1",
-  "description": "Obsidian plugin that syncs a vault with a git repository in small pieces, so that it works on a phone",
+  "version": "0.13.0",
+  "description": "Obsidian plugin that syncs a vault with a git repository: with git on a computer, and in small pieces without it on a phone",
   "private": true,
   "type": "module",
   "license": "MIT",
