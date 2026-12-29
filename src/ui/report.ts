@@ -396,6 +396,8 @@ export class Report {
       this.section("Not sent for their size", result.refused, result.refusedWhy ?? "More than Obsidian can hold at once. They stay in this vault as they are.");
       this.section("Junctions", result.junctions, "Git takes one for a folder, so neither it nor what it leads to is synced. A symbolic link in its place is synced as a link.");
       this.section("Left out of this vault", [...result.tooLargeThere, ...result.sameName], "Too large to get on this device, or named like another file but for capital letters. They stay in the repository as they are. A file of that name that this vault holds stays as it is too.");
+      this.section("Encrypted, without a key", result.locked, "This device has no key that opens what the repository holds of them. They stay as they are on both sides. The key is given in the settings.");
+      this.section("Damaged in the repository", result.damaged, "They cannot be decrypted. This vault stays as it is there. A version from before is in the history of the repository.");
       this.section("Left for the next sync", result.busy, "Changed while the sync ran, or could not be written.");
       if (el.childElementCount === before) {
         el.createEl("p", { text: "Nothing. The vault and the repository held the same files.", cls: "piecemeal-git-note" });

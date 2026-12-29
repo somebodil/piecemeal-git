@@ -3,11 +3,12 @@ import { followed } from "./config.ts";
 import { type Disk, type Seen } from "./disk.ts";
 import { folderOf, foldersOf, type Fs, join } from "./fs.ts";
 import { type Git, GitError, isAtLeast, parseEntries, parseStatus, type Status } from "./git.ts";
-import { mergeIgnore, takeOver } from "./ignore.ts";
+import { escapePattern, mergeIgnore, takeOver } from "./ignore.ts";
 import { merge3 } from "./merge.ts";
 import { MODE_FILE, MODE_LINK, modeOfLinkFile, objectId } from "./objects.ts";
 import { RejectedError } from "./protocol.ts";
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
+import { ATTRIBUTES } from "./seal.ts";
 import {
   batches,
   becameLinks,
@@ -105,6 +106,11 @@ interface Kept {
   conflicts?: { commit: string; head: string | null; files: Record<string, Entry & { size: number | null }> };
   /** What the server does not take for its size */
   refused?: Refused;
+}
+
+/** The `.gitattributes` among these files. */
+function attributesIn(files: Entries): Entries {
+  return new Map([...files].filter(([path]) => path === ATTRIBUTES || path.endsWith(`/${ATTRIBUTES}`)));
 }
 
 /** Where the repository stands. */
@@ -720,7 +726,16 @@ export class Repository {
       await git.do(["update-index", "--force-remove", "-z", "--stdin"], { index, set: exact, input: toLines(gone) });
     }
     if (isThere.size > 0) {
-      await git.do(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { index, set: exact, input: toLines([...change].filter((path) => isThere.has(path))) });
+      const add = async (paths: string[], set: string[] = []): Promise<unknown> =>
+        paths.length > 0 && git.do(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { index, set: [...exact, ...set], input: toLines(paths) });
+      const coming = await this.sealed(at, [...isThere], head, theirs);
+      await add([...change].filter((path) => isThere.has(path) && !coming.has(path)));
+      if (coming.size > 0) {
+        const rules = `${at.place}/attributes`;
+        await disk.write(rules, encode([...coming].map(([path, filter]) => `${JSON.stringify(escapePattern(path))} filter=${filter}\n`).join("")));
+        await add([...coming.keys()], [`core.attributesFile=${rules}`]);
+        await disk.remove(rules);
+      }
     }
     const vault = change.size + renamed.size === 0 ? new Map(before) : parseEntries(await git.list(["ls-files", "-s", "-z"], { index }));
     // Where git is not to make links it takes what is written into the file of one for where the link points
@@ -762,13 +777,7 @@ export class Repository {
   private async setAside(paths: string[], index: Entries, theirs: Entries, found: Status[], change: Set<string>, aside: Set<string>, result: SyncResult): Promise<void> {
     const { git } = this;
     // Large files that git keeps elsewhere (LFS) go as a few bytes
-    const kinds = await git.list(["check-attr", "-z", "--stdin", "filter"], { input: toLines(paths) });
-    const filtered = new Set<string>();
-    for (let i = 0; i + 2 < kinds.length; i += 3) {
-      if (!["unspecified", "unset", "set"].includes(kinds[i + 2])) {
-        filtered.add(kinds[i]);
-      }
-    }
+    const filtered = await this.filters(paths);
     const gone = new Set(found.filter(({ file }) => file === "D").map(({ path }) => index.get(path)?.oid));
     const left: string[] = [];
     for (const path of paths) {
@@ -788,6 +797,43 @@ export class Repository {
       left.push(path);
     }
     result.refused = left;
+  }
+
+  /**
+   * The filters that `.gitattributes` names for files, by their paths.
+   * @param index one whose `.gitattributes` count, and not those of the vault
+   */
+  private async filters(paths: string[], index?: string): Promise<Map<string, string>> {
+    const said = await this.git.list(["check-attr", ...(index === undefined ? [] : ["--cached"]), "-z", "--stdin", "filter"], { index, input: toLines(paths) });
+    const named = new Map<string, string>();
+    for (let i = 0; i + 2 < said.length; i += 3) {
+      if (!["unspecified", "unset", "set"].includes(said[i + 2])) {
+        named.set(said[i], said[i + 2]);
+      }
+    }
+    return named;
+  }
+
+  /**
+   * Looks for files among these that are to be encrypted with git-crypt, before they are read into an index.
+   * Returns those of which only the `.gitattributes` say so that come with this sync, with their filters: git does
+   * not know of them yet, and would send them as they are. Throws where git is not told how to encrypt. It says
+   * nothing of that itself, and commits them as they are.
+   */
+  private async sealed(at: Opened, paths: string[], head: Entries, theirs: Entries): Promise<Map<string, string>> {
+    const isSealed = ([, filter]: [string, string]): boolean => /^git-crypt(?:-|$)/.test(filter);
+    const here = await this.filters(paths);
+    let coming = new Map<string, string>();
+    const rules = attributesIn(theirs);
+    if ([...rules].some(([path, entry]) => !same(entry, head.get(path)))) {
+      await this.tree(at, rules, null);
+      coming = new Map([...(await this.filters(paths, `${at.place}/tree`))].filter((one) => isSealed(one) && here.get(one[0]) !== one[1]));
+    }
+    const open = [...here, ...coming].filter((one) => isSealed(one) && !at.config.has(`filter.${one[1]}.clean`)).map(([path]) => path);
+    if (open.length > 0) {
+      throw new NotNowError(`These files are to be encrypted, and git on this computer has no key for that, so it would send them as they are: ${open.slice(0, 5).join(", ")}. Nothing was synced. Unlock the repository with git-crypt first.`);
+    }
+    return coming;
   }
 
   // --- Trees and commits ------------------------------------------------------
@@ -1876,11 +1922,14 @@ export class Repository {
     return (await this.git.do(["cat-file", "--filters", `--path=${path}`, oid])).out;
   }
 
-  /** Writes versions of the repository into the vault. What the files held goes where a person can get it back. */
-  private async putBack(at: Opened, files: Entries): Promise<void> {
+  /**
+   * Writes versions of the repository into the vault. What the files held goes where a person can get it back.
+   * @param of the commit whose `.gitattributes` say how: without them git would write what it holds of a file with a filter
+   */
+  private async putBack(at: Opened, files: Entries, of: string | null): Promise<void> {
     // Not where the files of a sync wait: what a sync that was stopped left there tells the next one how far it came
     const back = `${at.place}/back`;
-    await this.stage(at, back, files, [...files.keys()]);
+    await this.stage(at, back, new Map([...attributesIn(await this.files(of)), ...files]), [...files.keys()]);
     for (const [path, entry] of files) {
       if ((await this.seen(path)) !== null) {
         await this.putAway(path);
@@ -1905,7 +1954,7 @@ export class Repository {
     }
     // Before the others: a file can have been where a folder of new ones is
     await removeEmptied(this.options.fs, added);
-    await this.putBack(at, files);
+    await this.putBack(at, files, at.head);
     // What was staged of them goes with the change
     const staged = parseEntries(await this.git.list(["ls-files", "-s", "-z"]));
     const lines = changes.flatMap(({ path, before }) =>
@@ -1957,7 +2006,7 @@ export class Repository {
       await this.keep(at, kept);
     };
     const theirs = [...choices].filter(([, choice]) => choice === "theirs").map(([path]) => path);
-    await this.putBack(at, new Map(theirs.map((path) => [path, entryOf(waiting[path])])));
+    await this.putBack(at, new Map(theirs.map((path) => [path, entryOf(waiting[path])])), kept.conflicts?.commit ?? at.head);
     await note(theirs);
     for (const [path, choice] of choices) {
       if (choice === "theirs") {

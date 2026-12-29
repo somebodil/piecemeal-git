@@ -9,7 +9,7 @@ import { explain, gitAddress, httpsAddress, sameAddress, withGit } from "./words
 /** A row of the settings: what it is called, which of the settings it holds, and where it is shown if not everywhere. */
 type Row = { name: string; desc?: string; only?: "phone" | "computer" } & (
   | { type: "text"; key: "url" | "branch" | "authorName" | "authorEmail" | "device" | "dropPaths"; placeholder: string; validate?: (value: string) => string | undefined }
-  | { type: "secret"; key: "tokenSecret" }
+  | { type: "secret"; key: "tokenSecret" | "sealSecret" }
   | { type: "number"; key: "maxFileMB" | "everyMinutes"; min: number }
   | { type: "toggle"; key: "onStart" | "mergeText" | "trimNotes" | "dropLocal" }
   /** A row that holds none of the settings, and is drawn by the tab */
@@ -95,6 +95,17 @@ const GROUPS: { heading: string; rows: Row[] }[] = [
             return (error as Error).message;
           }
         },
+      },
+    ],
+  },
+  {
+    heading: "Encrypted files",
+    rows: [
+      {
+        type: "secret",
+        key: "sealSecret",
+        name: "Key",
+        desc: "For a repository that holds some of its files encrypted with git-crypt: the key that git-crypt export-key writes, in base64, as one line. The vault holds these files as they are, and the repository gets them encrypted. Without the key they are not synced. It is kept in the secret storage of Obsidian, not in the vault.",
       },
     ],
   },
@@ -202,6 +213,11 @@ export class SettingsTab extends PluginSettingTab {
     return `By the plugin itself, as on a phone. ${why}.${git === null ? "" : " Its git does not learn of what is synced: to git, what comes looks like changes of yours."}`;
   }
 
+  /** True while a row for something secret is of no use here. */
+  private withoutSecret(key: "tokenSecret" | "sealSecret"): boolean {
+    return key === "tokenSecret" ? this.withoutToken() : this.plugin.byGit;
+  }
+
   /** What is said under a row, with where its value comes from if that is git. */
   private descOf(row: Row): string | undefined {
     const { config, used, git } = this.plugin;
@@ -211,7 +227,10 @@ export class SettingsTab extends PluginSettingTab {
     if (row.key === "trimNotes" && this.plugin.byGit) {
       return `${row.desc ?? ""} Not used on this computer: git does the sync here, and sends every file as it is.`;
     }
-    if (row.type === "secret" && this.gitMayWrite) {
+    if (row.key === "sealSecret" && this.plugin.byGit) {
+      return "Not used on this computer: git does the sync here, and git-crypt encrypts for it.";
+    }
+    if (row.key === "tokenSecret" && this.gitMayWrite) {
       const way = sshAddress(git?.address ?? "") !== null ? "with its key for SSH" : "with the login that it keeps";
       return `Not needed. Git on this computer reaches its repository ${way}, and so does this plugin. A token is for another address.`;
     }
@@ -259,7 +278,7 @@ export class SettingsTab extends PluginSettingTab {
       case "text":
         return { name, desc, control: { type: "text", key: row.key, placeholder: row.placeholder, validate: row.validate } };
       case "secret":
-        return { name, desc, control: { type: "secret", key: row.key, disabled: () => this.withoutToken() } };
+        return { name, desc, control: { type: "secret", key: row.key, disabled: () => this.withoutSecret(row.key) } };
       case "number":
         return { name, desc, control: { type: "number", key: row.key, min: row.min } };
       case "toggle":
@@ -339,7 +358,7 @@ export class SettingsTab extends PluginSettingTab {
             setting.addText((input) => input.setPlaceholder(row.placeholder).setValue(settings[row.key]).onChange(change));
             break;
           case "secret":
-            setting.addComponent((el) => new SecretComponent(this.app, el).setValue(settings[row.key]).setDisabled(this.withoutToken()).onChange(change));
+            setting.addComponent((el) => new SecretComponent(this.app, el).setValue(settings[row.key]).setDisabled(this.withoutSecret(row.key)).onChange(change));
             break;
           case "number":
             setting.addText((input) => input.setValue(String(settings[row.key])).onChange((value) => change(Number(value))));

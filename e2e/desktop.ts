@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import { Computer } from "../tests/computer.ts";
+import { filters, KEYS } from "../tests/crypt.ts";
 import { TestServer } from "../tests/server.ts";
 import { ID, install, openObsidian, openWindow, type Page, sleep } from "./obsidian.ts";
 
@@ -57,6 +58,7 @@ interface Result {
   conflicts: string[];
   refused: string[];
   busy: string[];
+  locked: string[];
 }
 /** Syncs, and says yes where the plugin asks. */
 const sync = (): Promise<Result | null> =>
@@ -68,7 +70,7 @@ const sync = (): Promise<Result | null> =>
       await sleep(30);
     }
     const r = await going;
-    return r === null ? (window.wrong.push("sync: " + plugin.last?.text), null) : { uploaded: r.uploaded, downloaded: r.downloaded, merged: r.merged, conflicts: r.conflicts, refused: r.refused, busy: r.busy };`);
+    return r === null ? (window.wrong.push("sync: " + plugin.last?.text), null) : { uploaded: r.uploaded, downloaded: r.downloaded, merged: r.merged, conflicts: r.conflicts, refused: r.refused, busy: r.busy, locked: r.locked };`);
 /** The vault, the repository and a new clone hold the same, and git has nothing to say. */
 let clones = 0;
 const agree = async (what: string): Promise<void> => {
@@ -219,6 +221,78 @@ const PARTS: Record<string, () => Promise<void>> = {
       await agree(`after "${button}"`);
       other.git("pull", "-q", "origin", "main");
     }
+  },
+  /** Notes that the repository holds encrypted, and the vault as they are */
+  async sealed() {
+    const secret = "made-up-secret";
+    const text = `one\ntwo ${secret}\nthree\nfour\nfive\nsix\nseven\n`;
+    const tight = (what: string): void => {
+      const started = server.git("remote.git", "cat-file", "blob", "main:s-note.md").startsWith("\0GITCRYPT\0");
+      const shows = (word: string): boolean => server.git("remote.git", "log", "--all", "--oneline", `-S${word}`) !== "";
+      check(`${what}: the repository never held the text as it is`, started && !shows(secret) && shows("filter=git-crypt"), { started });
+    };
+    for (const setting of filters(KEYS.key)) {
+      other.git(...setting);
+      if (byGit) {
+        vault.git(...setting);
+      }
+    }
+    await other.write(".gitattributes", "s-*.md filter=git-crypt merge=git-crypt diff=git-crypt\n");
+    await other.write("s-note.md", text);
+    sent();
+    if (!byGit) {
+      const without = await sync();
+      check("without a key an encrypted note is left out, and the rest comes", without?.locked.join() === "s-note.md" && !existsSync(path.join(vault.dir, "s-note.md")) && without.downloaded.includes(".gitattributes"), without);
+      await page.run(`app.secretStorage.setSecret("e2e-key", ${JSON.stringify(KEYS.key)}); plugin.config.sealSecret = "e2e-key"; plugin.saveSettings();`);
+    }
+    const came = await sync();
+    check("an encrypted note comes as it is", came?.locked.length === 0 && onDisk("s-note.md") === text, { came, wrong: await page.run("return window.wrong.splice(0);") });
+
+    await openNote("s-note.md");
+    await cursorAtEnd();
+    await page.type("typed here");
+    await vault.write("s-new.md", `${secret} of the vault\n`);
+    await other.write("s-note.md", text.replace("one", "ONE"));
+    sent();
+    await sleep(500);
+    const merged = await sync();
+    other.git("pull", "-q", "origin", "main");
+    const both = `${text.replace("one", "ONE")}typed here`;
+    check("what both sides changed in it is put together", merged?.conflicts.length === 0 && onDisk("s-note.md") === both && (await other.read("s-note.md")) === both && (await other.read("s-new.md")) === `${secret} of the vault\n`, { merged, here: onDisk("s-note.md") });
+    tight("both ways");
+
+    await vault.write("s-note.md", text.replace("two", "my two"));
+    await sleep(700);
+    const shownDiff = await page.run<string>(`
+      await plugin.look();
+      const change = plugin.changes.find((c) => c.path === "s-note.md");
+      await plugin.openDiff(change);
+      for (let i = 0; i < 100 && !document.querySelector(".piecemeal-git-diff")?.textContent.includes("my two"); i++) await sleep(50);
+      const said = document.querySelector(".piecemeal-git-diff")?.textContent ?? "";
+      window.closeDialogs();
+      return said;`);
+    check("it is compared by its text", shownDiff.includes(`two ${secret}`) && shownDiff.includes("my two") && !shownDiff.includes("GITCRYPT"), shownDiff.slice(0, 300));
+    await page.run(`await plugin.revert(plugin.changes.filter((c) => c.path === "s-note.md"), false);`);
+    check("and taken back", onDisk("s-note.md") === both, onDisk("s-note.md"));
+
+    await other.write("s-note.md", both.replace("two", "their two"));
+    sent();
+    await vault.write("s-note.md", both.replace("two", "my two"));
+    await sleep(700);
+    const stopped = await sync();
+    await page.run(`await plugin.settle("s-note.md", "theirs"); for (let i = 0; i < 200 && (plugin.conflicts.length > 0 || plugin.running); i++) await sleep(50);`);
+    await sync();
+    check("the sync stops where both changed the same line, and takes what is chosen", stopped?.conflicts.join() === "s-note.md" && onDisk("s-note.md") === both.replace("two", "their two"), { stopped, here: onDisk("s-note.md") });
+    tight("settled");
+
+    // The clones that the other parts make have no key
+    for (const file of ["s-note.md", "s-new.md", ".gitattributes"]) {
+      await vault.fs.remove(file);
+    }
+    await sleep(700);
+    await sync();
+    other.git("pull", "-q", "origin", "main");
+    await agree("sealed");
   },
   async revert() {
     await vault.write("b.md", "all other\n");

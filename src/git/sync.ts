@@ -22,6 +22,7 @@ import {
 import { parsePack, writePack } from "./pack.ts";
 import { capabilities, fetchPack, lsRefs, objectSizes, push, RejectedError, type Remote, RemoteError, ZERO_OID } from "./protocol.ts";
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
+import { ATTRIBUTES, attributesOf, isSealed, readKey, SealError, Seals } from "./seal.ts";
 import { ObjectStore } from "./store.ts";
 import { isNote, trimNote } from "./trim.ts";
 import { type Apart } from "./zlib.ts";
@@ -96,6 +97,12 @@ export interface SyncOptions {
    * device needs to go on syncing.
    */
   keepHere?: (path: string) => boolean;
+  /**
+   * The key for the files that the repository holds encrypted, as
+   * `git-crypt export-key` writes it, in base64. Without it those files are
+   * left as they are on both sides.
+   */
+  sealKey?: string;
   /** A file larger than this is neither sent nor asked for in one piece */
   maxFileBytes: number;
   /**
@@ -246,6 +253,13 @@ export interface SyncResult {
    * for a folder, so it cannot be sent as a link, and what it leads to is not sent.
    */
   junctions: string[];
+  /**
+   * Files that are encrypted in the repository, or are to be, and that this
+   * device has no key for that opens them. They stay as they are on both sides.
+   */
+  locked: string[];
+  /** Files of the remote that cannot be decrypted with the key that opens the others. They stay as they are on both sides. */
+  damaged: string[];
   /** Files that changed while the sync ran. The next sync takes care of them. */
   busy: string[];
   /**
@@ -324,6 +338,10 @@ interface State {
   rejoin?: true;
   /** What the remote does not take for its size (`leaveLarge`) */
   refused?: Refused;
+  /** The `id` of the key that was seen to be the one of the repository */
+  sealKey?: string;
+  /** The files of `tree` that the repository holds encrypted, with the names of their keys */
+  sealed?: Record<string, string>;
 }
 
 /** The version of the remote that a file of the vault stands against, while the sync waits for a person. */
@@ -620,7 +638,7 @@ export async function inAttempts<T extends Starting>(options: T, attemptSync: (o
     done.commit = result.commit;
     done.refusedWhy = result.refusedWhy;
     // What only the last attempt can tell: it took these, and found them so
-    for (const key of ["downloaded", "deletedHere", "replaced", "conflicts", "tooLargeChanged", "tooLargeThere", "refused", "sameName", "junctions", "busy", "dropped"] as const) {
+    for (const key of ["downloaded", "deletedHere", "replaced", "conflicts", "tooLargeChanged", "tooLargeThere", "refused", "sameName", "junctions", "locked", "damaged", "busy", "dropped"] as const) {
       done[key] = result[key];
     }
     return done;
@@ -749,6 +767,27 @@ async function fetchContents({ http, remote, apart }: SyncOptions, oids: Iterabl
   return new Map((await parsePack(pack, undefined, apart)).map(({ oid, data }) => [oid, data]));
 }
 
+/** What is encrypted in the repository, as the vault says, and the key for it. Good for these files. */
+async function sealsFor({ fs, sealKey }: SyncOptions, paths: Iterable<string>): Promise<Seals> {
+  const seals = new Seals(sealKey === undefined ? null : await readKey(sealKey));
+  await seals.load(fs, attributesOf(paths));
+  return seals;
+}
+
+/** What the vault would hold for versions of files that the remote has, by their ids. It may not give all of them. */
+export async function contentsOf(options: SyncOptions, files: { path: string; oid: string }[]): Promise<Map<string, Uint8Array>> {
+  const seals = await sealsFor(options, files.map(({ path }) => path));
+  const contents = await fetchContents(options, files.map(({ oid }) => oid));
+  const out = new Map<string, Uint8Array>();
+  for (const { path, oid } of files) {
+    const data = contents.get(oid);
+    if (data !== undefined) {
+      out.set(oid, await seals.open(path, data));
+    }
+  }
+  return out;
+}
+
 /**
  * Takes changes of the vault back: a file that was changed holds again what
  * it held at the last sync, a new file goes, and one that was removed is
@@ -775,10 +814,19 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     }
   }
   const leftAlone = new Set(left);
+  const seals = await sealsFor(options, changes.map((change) => change.path));
   const held = new Map<string, Uint8Array>();
   for (const batch of batches(wanted, ([, size]) => size, options.batchBytes)) {
     for (const [oid, data] of await fetchContents(options, batch.map(([oid]) => oid))) {
       held.set(oid, data);
+    }
+  }
+  /** What the files are to hold, by their paths */
+  const texts = new Map<string, Uint8Array>();
+  for (const { path, before } of changes) {
+    const data = before === null ? undefined : held.get(before.oid);
+    if (data !== undefined) {
+      texts.set(path, before!.mode === MODE_LINK ? data : await seals.open(path, data));
     }
   }
 
@@ -796,7 +844,7 @@ export async function revert(options: SyncOptions, changes: LocalChange[]): Prom
     if (change.before === null) {
       continue;
     }
-    const data = held.get(change.before.oid);
+    const data = texts.get(change.path);
     if (data === undefined) {
       if (!leftAlone.has(change.path)) {
         throw new Error(`The server did not send ${change.path} as it was.`);
@@ -890,11 +938,12 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
   const state = await readState(fs, statePath);
   const waiting = state?.conflicts ?? {};
   const tooLarge = (theirs: Waiting): boolean => theirs.size !== null && theirs.size > options.maxFileBytes;
+  const seals = await sealsFor(options, choices.keys());
   for (const [path, choice] of choices) {
     if (!Object.hasOwn(waiting, path)) {
       throw new Error(`${path} does not wait to be settled.`);
     }
-    if (choice === "theirs" && tooLarge(waiting[path]) && options.largeBlob === undefined) {
+    if (choice === "theirs" && tooLarge(waiting[path]) && (options.largeBlob === undefined || seals.keyNameOf(path) !== null)) {
       throw new Error(`The repository's version of ${path} is too large to come to this device.`);
     }
   }
@@ -959,9 +1008,10 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
         if (data === undefined) {
           throw new Error(`The server did not send the repository's version of ${path}.`);
         }
+        const text = theirs.mode === MODE_LINK ? data : await seals.open(path, data);
         // What the file holds now makes room first, so that it can be had back
         await putAway(fs, path);
-        await writeAs(fs, path, theirs.mode, data);
+        await writeAs(fs, path, theirs.mode, text);
         await settled(path, "theirs");
       }
     }
@@ -991,6 +1041,8 @@ export function emptyResult(): SyncResult {
     refused: [],
     sameName: [],
     junctions: [],
+    locked: [],
+    damaged: [],
     busy: [],
     dropped: [],
     versions: new Map(),
@@ -1114,18 +1166,59 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   };
 
   /**
+   * What is encrypted in the repository. The rules are read once it is known
+   * which files the sync is about, and no file of the vault is read before.
+   */
+  const seals = new Seals(options.sealKey === undefined ? null : await readKey(options.sealKey));
+  /** The ids of contents that are encrypted, as far as this sync read or made them, with the names of their keys */
+  const sealedIds = new Map<string, string>();
+  const noteSealed = (path: string, oid: string): void => {
+    const name = seals.keyNameOf(path);
+    if (name !== null) {
+      sealedIds.set(oid, name);
+    }
+  };
+  /**
+   * Files that the vault holds encrypted, as the repository does: up to 0.13
+   * they came so. Nobody can have written anything into them, so the version
+   * of the remote takes their place, as it is.
+   */
+  const asInRepository = new Set<string>();
+  /** Notes that the key is the one of the repository, or that it is not known to be */
+  const trust = (fits: boolean): void => {
+    seals.fits = fits;
+    state.sealKey = fits ? seals.key?.id : undefined;
+  };
+  /** What the last sync knew of it. Good for what is done without the remote. */
+  const trustAsBefore = (): void => {
+    seals.fits = state.sealKey !== undefined && state.sealKey === seals.key?.id;
+    seals.kept = new Map(Object.entries(state.sealed ?? {}));
+  };
+
+  /**
    * What a file of the vault holds as the sync takes it, from what was read
    * of it: a note that holds none of the versions in `known` is a change of
-   * this device, and is taken as it is sent, trimmed (`trimNotes`). Not for a
-   * link: what is read of it is where it points.
+   * this device, and is taken as it is sent, trimmed (`trimNotes`). `data` is
+   * what the repository is to hold, `oid` the id of that, and `text` the same
+   * before it is encrypted. Not for a link: what is read of it is where it points.
    */
-  const asSent = async (path: string, data: Uint8Array, known: (string | undefined)[]): Promise<{ data: Uint8Array; oid: string }> => {
-    const oid = await objectId({ type: "blob", data });
-    if (options.trimNotes !== true || !isNote(path) || known.includes(oid)) {
-      return { data, oid };
+  const asSent = async (path: string, raw: Uint8Array, known: (string | undefined)[]): Promise<{ text: Uint8Array; data: Uint8Array; oid: string }> => {
+    const isRaw = isSealed(raw) && seals.keyNameOf(path) !== null;
+    if (isRaw) {
+      asInRepository.add(path);
     }
-    const trimmed = trimNote(data);
-    return trimmed === null ? { data, oid } : { data: trimmed, oid: await objectId({ type: "blob", data: trimmed }) };
+    const taken = async (text: Uint8Array): Promise<{ text: Uint8Array; data: Uint8Array; oid: string }> => {
+      const data = isRaw ? text : await seals.close(path, text);
+      const oid = await objectId({ type: "blob", data });
+      noteSealed(path, oid);
+      return { text, data, oid };
+    };
+    const whole = await taken(raw);
+    if (options.trimNotes !== true || !isNote(path) || isRaw || known.includes(whole.oid)) {
+      return whole;
+    }
+    const trimmed = trimNote(raw);
+    return trimmed === null ? whole : taken(trimmed);
   };
 
   /**
@@ -1144,6 +1237,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const raw = await fs.read(path);
     return raw === null ? null : { raw, link: false, ...(await asSent(path, raw, known)) };
   };
+
+  /** Reads what the `.gitattributes` say that a look at the vault found */
+  const loadSeals = (): Promise<void> => seals.load(fs, [...listings].filter(([, { files }]) => files.has(ATTRIBUTES)).map(([dir]) => join(dir, ATTRIBUTES)));
 
   /** The `.gitignore` files that have a say in a folder, the one of the vault first */
   type Level = { dir: string; decide: Verdict };
@@ -1280,7 +1376,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     local.synced = true;
     const agreed = new Map(Object.entries(state.tree));
     noteSpelling(agreed.keys());
-    const { found, seen, scanned } = await look(new Map(), agreed, state);
+    const looked = await look(new Map(), agreed, state);
+    await loadSeals();
+    trustAsBefore();
+    // What is encrypted and cannot be read here is not looked into
+    const found = looked.found.filter((path) => !seals.isLocked(path));
+    const { seen, scanned } = looked;
     const changed = new Map<string, LocalChange>();
     /** Files that are not as they were by their size or time, and have to be read to know */
     const unread: string[] = [];
@@ -1313,7 +1414,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     await readAll(unread, scanned, read);
     for (const [path, before] of agreed) {
       // What is tracked but not in the vault on purpose is not gone
-      if (!seen.has(path) && state.absent[path] !== true && inVault(before) && !excluded(path, false)) {
+      if (!seen.has(path) && state.absent[path] !== true && inVault(before) && !excluded(path, false) && !seals.isLocked(path)) {
         changed.set(path, { path, kind: "removed", before, beforeSize: state.stat[path]?.size ?? null, size: null });
       }
     }
@@ -1331,6 +1432,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // which a change wins over.
   if (state.conflicts !== undefined) {
     const still: Record<string, Waiting> = {};
+    await seals.load(fs, attributesOf(Object.keys(state.conflicts)));
+    trustAsBefore();
     for (const [path, theirs] of Object.entries(state.conflicts)) {
       if (drops(path)) {
         // Waits for nobody: it is to hold the version of the remote
@@ -1339,7 +1442,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const before = state.tree[path]?.oid;
       const size = (await fs.stat(path))?.size;
       // Too large to read and see what it holds: it waits until a person says so
-      const now = size === undefined || size > options.maxFileBytes ? null : await readHere(path, [theirs.oid, before]);
+      const now = size === undefined || size > options.maxFileBytes || seals.isLocked(path) ? null : await readHere(path, [theirs.oid, before]);
       if (size !== undefined && now === null) {
         still[path] = theirs;
         continue;
@@ -1506,12 +1609,17 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // that, a vault that meets a repository for the first time would send what
   // the repository leaves out on purpose. One whose changes here are dropped
   // counts as the remote has it, too.
+  // So does a `.gitattributes`, for what it wants encrypted: what one that is
+  // about to come wants encrypted is not sent as it is.
   /** The text of such a file, by its path */
   const rulesToCome = new Map<string, string>();
+  /** The `.gitattributes` among them that are changed here as well: both versions count */
+  const besideOurs = new Set<string>();
   {
     const wants = new Map<string, string[]>();
     for (const [path, t] of there) {
-      if ((path !== ".gitignore" && !path.endsWith("/.gitignore")) || !isFile(t) || excluded(path, false)) {
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      if ((name !== ".gitignore" && name !== ATTRIBUTES) || !isFile(t) || excluded(path, false)) {
         continue;
       }
       const b = base.get(path);
@@ -1523,8 +1631,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const data = await fs.read(path);
       const oid = data === null ? null : await objectId({ type: "blob", data });
       // The same on both sides, or changed here as well: what comes out of the two is not known yet
-      if (oid === t.oid || (!theirsCounts && oid !== null && oid !== b?.oid)) {
+      if (oid === t.oid) {
         continue;
+      }
+      if (!theirsCounts && oid !== null && oid !== b?.oid) {
+        if (name !== ATTRIBUTES) {
+          continue;
+        }
+        besideOurs.add(path);
       }
       wants.set(t.oid, [...(wants.get(t.oid) ?? []), path]);
     }
@@ -1582,6 +1696,54 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     return knownSizes;
   };
 
+  /**
+   * Sees whether the key is the one of the repository, by a file that it is to
+   * open there. Looked at again when the remote changed one of them: what this
+   * device encrypts with another key, no other device can read. Where nothing
+   * is encrypted yet there is nothing to hold it against, so the first file
+   * is encrypted on a computer.
+   */
+  const checkKey = async (): Promise<void> => {
+    const { key } = seals;
+    if (key === null) {
+      trust(false);
+      return;
+    }
+    const sealed = [...there].filter(([path, entry]) => isFile(entry) && !excluded(path, false) && seals.keyNameOf(path) === key.name);
+    const isNews = ([path, entry]: [string, Entry]): boolean => !same(entry, base.get(path));
+    if (seals.fits && !sealed.some(isNews)) {
+      return;
+    }
+    // What is new first
+    const oids = [...new Set([...sealed.filter(isNews), ...sealed].map(([, { oid }]) => oid))];
+    const sizes = await sizesFor(oids);
+    const small = oids.filter((oid) => (sizes.get(oid) ?? 0) <= maxFileBytes);
+    for (const batch of batches(small, (oid) => sizes.get(oid) ?? SMALL_BYTES, options.batchBytes)) {
+      const held = [...(await fetchContents(options, batch)).values()].filter(isSealed);
+      for (const data of held) {
+        try {
+          await key.open(data);
+          trust(true);
+          return;
+        } catch (error) {
+          if (!(error instanceof SealError)) {
+            throw error;
+          }
+        }
+      }
+      if (held.length > 0) {
+        log("the key for encrypted files opens none of those of the repository");
+        trust(false);
+        return;
+      }
+    }
+    // A key that opened them before stays the one, though a computer encrypts them no more
+    trust(seals.fits);
+  };
+  /** True for a file that is encrypted and cannot be read or written here. A link that has the name of one is none, and is left as it is too. */
+  const isLocked = (path: string): boolean =>
+    seals.isLocked(path) || (seals.keyNameOf(path) !== null && [base, there].some((files) => files.get(path)?.mode === MODE_LINK));
+
   /** Files that are not sent for their size, on a computer */
   const stay = (...paths: string[]): void => {
     result.refused.push(...paths);
@@ -1632,8 +1794,27 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       await early?.catch(() => undefined);
       looked = await look(rulesToCome, base, state);
     }
+    await loadSeals();
+    trustAsBefore();
+    for (const [path, text] of rulesToCome) {
+      if (path.endsWith(ATTRIBUTES)) {
+        seals.add(path, text, besideOurs.has(path));
+      }
+    }
+    await checkKey();
     let { gitignore } = looked;
-    const { found, seen, scanned } = looked;
+    const { seen, scanned } = looked;
+    // What is encrypted and cannot be read here is not looked into
+    const found = looked.found.filter((path) => !isLocked(path));
+    result.locked = looked.found.filter((path) => isLocked(path) && !base.has(path) && !there.has(path));
+    for (const [path, { oid }] of base) {
+      const before = state.stat[path];
+      if (before !== undefined && state.racy?.[path] !== true && isLocked(path)) {
+        // Stays noted: once there is a key, it is seen whether the file changed since
+        stats.set(path, before);
+        seenAs.set(path, oid);
+      }
+    }
 
     const tooLarge: string[] = [];
     /** Tracked files that the vault does not hold any more, by the size that they had */
@@ -1719,7 +1900,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       }
       held.set(path, { oid: now.oid, mode });
     };
-    const asItWas = (path: string, stat: FileStat): boolean => base.has(path) && asNoted(state, path, stat, sendBytes);
+    const asItWas = (path: string, stat: FileStat): boolean =>
+      base.has(path) && asNoted(state, path, stat, sendBytes) && (seals.keyNameOf(path) === null || state.sealed?.[path] !== undefined || stat.size > sendBytes);
     // The files that have to be read to know what they hold: new ones, and ones that are not as they were
     const unread = found.filter((path) => {
       const stat = scanned.get(path);
@@ -1867,6 +2049,10 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // Never synced: whatever the remote has under this name stays there, and is not taken
       continue;
     }
+    if (isLocked(path)) {
+      result.locked.push(path);
+      continue;
+    }
     if (path === ".gitignore" && addedToTheirs) {
       // What the vault holds of it is the one of the remote, with the files that are too large added
       uploads.push(path);
@@ -1895,6 +2081,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // that it may be run, or that it is a link. The device does not know such things. The remote is right.
       h = t;
       here.set(path, t);
+    }
+    if (asInRepository.has(path) && t !== undefined && isFile(t)) {
+      downloads.push({ path, entry: t });
+      if (!same(h, t) && !same(h, b)) {
+        replaced.add(path);
+      }
+      continue;
     }
     if (drops(path) && !same(h, b) && !same(h, t)) {
       // What this device changed, made or removed gives way: the vault holds what the remote holds
@@ -1988,6 +2181,18 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       return null;
     }
   };
+  /** What the vault is to hold for a file of the remote. Undefined where there is nothing, or nothing that can be decrypted. */
+  const openHere = async (path: string, data: Uint8Array | undefined): Promise<Uint8Array | undefined> => {
+    try {
+      return data === undefined ? undefined : await seals.open(path, data);
+    } catch (error) {
+      if (!(error instanceof SealError)) {
+        throw error;
+      }
+      log(error.message);
+      return undefined;
+    }
+  };
   /**
    * Puts together what both sides made of texts, with one request for what
    * the remote holds of all of them. Null for one where that cannot be done:
@@ -2005,7 +2210,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         continue;
       }
       // What this device made of it, as it is sent
-      const { data: ours, oid } = await asSent(text.path, raw, knownOf(text.path));
+      const { text: ours, oid } = await asSent(text.path, raw, knownOf(text.path));
       if (oid === text.h.oid) {
         ready.push({ text, raw, ours });
       } else {
@@ -2016,8 +2221,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     for (const { text, raw, ours } of ready) {
       // Where the remote does not give one of them, each is asked for by itself
       const held = all ?? (ready.length > 1 ? await fetchTexts([text.b.oid, text.t.oid]) : null);
-      const was = held?.get(text.b.oid);
-      const theirs = held?.get(text.t.oid);
+      const there = held?.get(text.t.oid);
+      if (there !== undefined && !isSealed(there)) {
+        // It is not encrypted there any more, so only a `.gitattributes` that still says so counts
+        seals.kept.delete(text.path);
+      }
+      const [was, theirs] = await Promise.all([text.b, text.t].map(({ oid }) => openHere(text.path, held?.get(oid))));
       const both = was === undefined || theirs === undefined ? null : ((await (options.merge ?? merge3)(was, ours, theirs)) ?? (text.path === ".gitignore" ? mergeIgnore(was, ours, theirs) : null));
       out.set(text.path, both === null ? null : { raw, both });
     }
@@ -2124,7 +2333,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       continue;
     }
     const { raw, both } = made;
-    const entry: Entry = { oid: await objectId({ type: "blob", data: both }), mode: h.mode !== b.mode ? h.mode : t.mode };
+    const entry: Entry = { oid: await objectId({ type: "blob", data: await seals.close(path, both) }), mode: h.mode !== b.mode ? h.mode : t.mode };
     if (await changedSinceScan(path)) {
       result.busy.push(path);
       continue;
@@ -2244,6 +2453,15 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     }
     if (refused !== undefined) {
       next.refused = refused;
+    }
+    if (state.sealKey !== undefined) {
+      next.sealKey = state.sealKey;
+    }
+    for (const [path, entry] of agreed) {
+      const name = sealedIds.get(entry.oid) ?? (same(entry, state.tree[path]) ? state.sealed?.[path] : undefined);
+      if (name !== undefined) {
+        (next.sealed ??= {})[path] = name;
+      }
     }
     // A sync that came to its end has dealt with every file. Until then, what is still to be written stays noted.
     if (!ended && taking.size > 0) {
@@ -2430,7 +2648,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       let sizes: Promise<Map<string, number>> | null = null;
       const sizeOf = async (oid: string): Promise<number | undefined> => (await (sizes ??= sizesFor(toTake))).get(oid);
       /** The paths that wait for the content with an id */
-      const wanted = new Map<string, { path: string; entry: Entry }[]>();
+      const wanted = new Map<string, { path: string; entry: Entry; from?: string }[]>();
       /** `tooLarge` is the size of a file that stays out of the vault because of it */
       const settle = (path: string, entry: Entry, isAbsent: boolean, tooLarge?: number): void => {
         agreed.set(path, entry);
@@ -2542,7 +2760,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           continue;
         }
         const size = await sizeOf(entry.oid);
-        const { largeBlob } = options;
+        // A large file comes in pieces, which cannot be decrypted one by one
+        const largeBlob = seals.keyNameOf(from ?? path) === null ? options.largeBlob : undefined;
         const whole = size === undefined || size <= maxFileBytes;
         if (size !== undefined && (!whole || (largeBlob !== undefined && size > (options.wholeBytes ?? maxFileBytes)))) {
           const file = { oid: entry.oid, size, commit: thereCommit!, path: from ?? path };
@@ -2576,9 +2795,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         }
         const list = wanted.get(entry.oid);
         if (list === undefined) {
-          wanted.set(entry.oid, [{ path, entry }]);
+          wanted.set(entry.oid, [{ path, entry, from }]);
         } else {
-          list.push({ path, entry });
+          list.push({ path, entry, from });
         }
       }
 
@@ -2647,8 +2866,18 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           const kind = kindOf(oid);
           const before = seen.get(kind) ?? { bytes: 0, count: 0 };
           seen.set(kind, { bytes: before.bytes + data.length, count: before.count + 1 });
-          for (const { path, entry } of wanted.get(oid)!) {
+          for (const { path, entry, from } of wanted.get(oid)!) {
             tookOne();
+            const text = entry.mode === MODE_LINK ? data : await openHere(from ?? path, data);
+            if (text === undefined) {
+              // What the vault holds stays, and nothing new is agreed on: every sync asks for it again
+              taking.delete(path);
+              result.damaged.push(path);
+              continue;
+            }
+            if (isSealed(data)) {
+              noteSealed(from ?? path, oid);
+            }
             // Another file of this sync may have taken the name under another spelling
             if (await clashes(path, entry)) {
               continue;
@@ -2661,7 +2890,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
             }
             await makeRoom(path);
             const written = await put(path, entry, async () => {
-              await writeAs(fs, path, entry.mode, data);
+              await writeAs(fs, path, entry.mode, text);
               return true;
             });
             if (!written) {

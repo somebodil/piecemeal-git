@@ -105,6 +105,13 @@ describe("the words of the plugin", () => {
     assert.equal(restart(result({ downloaded: [".obsidian/plugins/x/data.json"], merged: [".obsidian/plugins/y/data.json"] }), ".obsidian", unread).length, 1);
   });
 
+  it("says which encrypted files it could not take", () => {
+    const [locked, damaged, ...rest] = concerns({ ...emptyResult(), locked: ["a.md", "b.md"], damaged: ["c.md"] });
+    assert.match(locked, /^Encrypted in the repository, .*: a\.md, b\.md\. .*Give the key in the settings\.$/);
+    assert.match(damaged, /^Damaged in the repository, .*: c\.md\. This vault stays as it is there\./);
+    assert.deepEqual(rest, []);
+  });
+
   it("takes two spellings of an address for one repository", () => {
     assert.equal(sameAddress("https://github.com/you/vault.git", "https://name@GitHub.com/you/vault/"), true);
     assert.equal(sameAddress("https://github.com/you/vault", "https://github.com/you/other"), false);

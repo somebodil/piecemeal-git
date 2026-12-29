@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { Computer } from "../tests/computer.ts";
+import { filters, KEYS } from "../tests/crypt.ts";
 import { TestServer } from "../tests/server.ts";
 import { ID, Page, sleep } from "./obsidian.ts";
 
@@ -140,6 +141,7 @@ interface Result {
   conflicts: string[];
   tooLargeIgnored: string[];
   tooLargeThere: string[];
+  locked: string[];
 }
 const onPhone = (): Promise<Result | null> =>
   page.run<Result | null>(`
@@ -150,7 +152,7 @@ const onPhone = (): Promise<Result | null> =>
       await sleep(30);
     }
     const r = await going;
-    return r === null ? (window.wrong.push("sync: " + plugin.last?.text), null) : { uploaded: r.uploaded, downloaded: r.downloaded, conflicts: r.conflicts, tooLargeIgnored: r.tooLargeIgnored, tooLargeThere: r.tooLargeThere };`);
+    return r === null ? (window.wrong.push("sync: " + plugin.last?.text), null) : { uploaded: r.uploaded, downloaded: r.downloaded, conflicts: r.conflicts, tooLargeIgnored: r.tooLargeIgnored, tooLargeThere: r.tooLargeThere, locked: r.locked };`);
 const onComputer = async (): Promise<{ conflicts: string[]; uploaded: string[]; downloaded: string[] }> => (await computer.repository()).sync();
 const write = (file: string, text: string): Promise<void> =>
   page.run(`
@@ -257,6 +259,43 @@ try {
   const changes = await page.run<string[]>(`await plugin.look(); const all = plugin.changes ?? []; await plugin.revert(all, false); return all.map((c) => c.kind + ":" + c.path);`);
   check("changes are taken back on the device", changes.join() === "changed:b.md,new:made.md,removed:still.md" && (await read("still.md")) === "still\n" && (await read("made.md")) === null, changes);
   await agree("revert");
+
+  // Notes that the repository holds encrypted, and the device and the computer as they are
+  const secret = "made-up-secret";
+  const text = `one\ntwo ${secret}\nthree\nfour\nfive\nsix\nseven\n`;
+  for (const setting of filters(KEYS.key)) {
+    computer.git(...setting);
+  }
+  await computer.write(".gitattributes", "s-*.md filter=git-crypt merge=git-crypt diff=git-crypt\n");
+  await computer.write("s-note.md", text);
+  await onComputer();
+  const without = await onPhone();
+  check("without a key an encrypted note is left out", without?.locked.join() === "s-note.md" && (await read("s-note.md")) === null, without);
+  await page.run(`app.secretStorage.setSecret("e2e-key", ${JSON.stringify(KEYS.key)}); plugin.config.sealSecret = "e2e-key"; plugin.saveSettings();`);
+  await onPhone();
+  check("and comes as it is once the key is given", (await read("s-note.md")) === text);
+  for (let i = 0; i < 4; i++) {
+    await write("s-note.md", `${(await read("s-note.md"))!}phone ${i}\n`);
+    await write(`s-phone ${i}.md`, `${secret} ${i}\n`);
+    await computer.write("s-note.md", `computer ${i}\n${(await computer.read("s-note.md"))!}`);
+    await sleep(300);
+    await (i % 2 === 0 ? Promise.allSettled([onPhone(), onComputer()]) : onPhone());
+    await page.run("window.wrong.splice(0);");
+    for (const sync of [onPhone, onComputer, onPhone, onComputer]) {
+      await sync();
+    }
+  }
+  const held = [await read("s-note.md"), await computer.read("s-note.md")];
+  check("both write into it, and no line is lost", held[0] === held[1] && [0, 1, 2, 3].every((i) => held[0]?.includes(`phone ${i}\n`) === true && held[0].includes(`computer ${i}\n`)), held);
+  const shows = (word: string): boolean => server.git("remote.git", "log", "--all", "--oneline", `-S${word}`) !== "";
+  check("the repository never held the text as it is", server.git("remote.git", "cat-file", "blob", "main:s-phone 3.md").startsWith("\0GITCRYPT\0") && !shows(secret) && shows("filter=git-crypt"));
+  for (const file of ["s-note.md", ".gitattributes", "s-phone 0.md", "s-phone 1.md", "s-phone 2.md", "s-phone 3.md"]) {
+    await remove(file);
+  }
+  await sleep(500);
+  await onPhone();
+  await onComputer();
+  await agree("encrypted notes");
 
   // Large files: what a device leaves out is not taken for removed, and the two do not write .gitignore in turns
   await computer.write("from the computer.bin", randomBytes(30 * MB));

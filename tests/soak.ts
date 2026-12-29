@@ -1,5 +1,5 @@
 // Devices that change one repository at random, for as long as wanted, and nothing may get lost:
-//   node tests/soak.ts [seconds] [seed]
+//   node tests/soak.ts [seconds] [seed] [sealed]
 //
 // Two computers whose vaults are git repositories, one whose vault is none, a phone, and a person
 // who works with git alone. Links come and go, and what is outside of the vaults stays as it is.
@@ -11,11 +11,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect, type Socket } from "node:net";
 import * as path from "node:path";
+import { filters, KEYS } from "./crypt.ts";
 import { NO_SETTINGS, QUIET_GIT } from "./env.ts";
 import { TestServer } from "./server.ts";
 
 const seconds = Number(process.argv[2] ?? 60);
 const seed = Number(process.argv[3] ?? Date.now() % 1_000_000);
+/** With "sealed", the notes of one folder are encrypted in the repository. */
+const isSealed = process.argv[4] === "sealed";
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 
 let state = seed;
@@ -68,6 +71,12 @@ const url = `http://127.0.0.1:${(proxy.address() as { port: number }).port}/${na
 
 const START = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`${["", "일기/", "a/b/", "c d/"][i % 4]}note ${i}.md`, Array.from({ length: 30 }, (_, n) => `start ${i}.${n}\n`).join("")]));
 server.commit(name, { ...START, ".gitignore": "*.tmp\n.piecemeal/\n.trash/\n", "pic.bin": Buffer.alloc(3000, 1), "always.txt": "word-always-0\n" }, "start");
+if (isSealed) {
+  // Not encrypted yet in the first commit. The first device that changes one of them encrypts it.
+  server.commit(name, { ".gitattributes": "일기/*.md filter=git-crypt merge=git-crypt diff=git-crypt\n" }, "encrypted from here on");
+  filters(KEYS.key).forEach((setting) => server.git(`${name}.git`, ...setting));
+}
+const sealedSince = server.git(`${name}.git`, "rev-parse", "main");
 
 /** What some of the links lead to. Nobody but this computer is to have it. */
 const OUT = path.join(server.root, "outside");
@@ -96,6 +105,10 @@ class Device {
       server.cloneWithGit(name, name_);
       this.git("config", "user.name", name_);
       this.git("config", "user.email", `${name_}@example.com`);
+      if (isSealed) {
+        filters(KEYS.key).forEach((setting) => this.git(...setting));
+        this.git("add", "--renormalize", ".");
+      }
       if (way === "git") {
         this.git("remote", "set-url", "origin", url);
       }
@@ -208,7 +221,7 @@ const count = (what: string): void => void (counts[what] = (counts[what] ?? 0) +
 async function sync(device: Device, { kill, meanwhile }: { kill?: number; meanwhile?: () => Promise<void> } = {}): Promise<{ ok: boolean; said: string }> {
   const settle = pick(["theirs", "mine"] as const);
   const mine = new Map(device.notes().map((file) => [file, device.read(file)]));
-  const child = spawn(process.execPath, [path.join(HERE, "soak-sync.ts"), device.way, device.dir, url], { env: { ...NO_SETTINGS, SETTLE: settle }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [path.join(HERE, "soak-sync.ts"), device.way, device.dir, url], { env: { ...NO_SETTINGS, SETTLE: settle, ...(isSealed ? { SEAL: KEYS.key } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   let said = "";
   child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
@@ -227,7 +240,7 @@ async function sync(device: Device, { kill, meanwhile }: { kill?: number; meanwh
       // Which of them were in that file is not known here
       const now = new Set(device.notes().flatMap((file) => wordsOf(device.read(file))));
       // The version that gave way can have come while the sync ran
-      const theirs = wordsOf(server.git(`${name}.git`, "log", "-p", "-m", "main", "--", ...settled.map((file) => `:(literal)${file}`)));
+      const theirs = wordsOf(server.git(`${name}.git`, "--attr-source=main", "log", "-p", "-m", "main", "--", ...settled.map((file) => `:(literal)${file}`)));
       theirs.filter((word) => !now.has(word)).forEach((word) => released.add(word));
     }
   }
@@ -352,6 +365,17 @@ async function quiet(device: Device): Promise<void> {
   throw new Error(`${device.name} does not come to rest (${device.way === "git" ? `${device.git("status", "--porcelain", "-b")} ${device.git("log", "--oneline", "-5", "--all")}` : ""}): ${last}`);
 }
 
+/** No commit since then holds a note of that folder as it is, unless it was so before. */
+function noneOpen(): void {
+  const git = (...args: string[]): string[] => server.git(`${name}.git`, "-c", "core.quotepath=false", ...args).split("\n");
+  const notes = (...from: string[]): string[] => git(...from).flatMap((line) => /^(?::\d+ \d+ \w+ )?(?:100\d+ blob )?([0-9a-f]{40})(?: \w)?\t일기\/[^/]*\.md$/.exec(line)?.[1] ?? []);
+  const before = new Set(notes("ls-tree", "-r", sealedSince));
+  const after = notes("log", "-m", "--raw", "--no-renames", "--no-abbrev", "--format=", "--diff-filter=AM", "--all", "--not", sealedSince);
+  const open = [...new Set(after)].filter((oid) => !before.has(oid) && !server.git(`${name}.git`, "cat-file", "blob", oid).startsWith("\0GITCRYPT\0"));
+  assert.deepEqual(open, [], "sent as they are");
+  counts["encrypted versions"] = new Set(after).size;
+}
+
 /** Every device holds what a new clone holds, git finds nothing broken, and no word is gone that nobody removed. */
 async function check(round: number): Promise<void> {
   personSends();
@@ -363,6 +387,12 @@ async function check(round: number): Promise<void> {
   const fresh = path.join(server.root, "fresh");
   rmSync(fresh, { recursive: true, force: true });
   server.cloneWithGit(name, "fresh");
+  if (isSealed) {
+    filters(KEYS.key).forEach((setting) => server.git("fresh", ...setting));
+    rmSync(path.join(fresh, "일기"), { recursive: true, force: true });
+    server.git("fresh", "checkout", "-q", "--", ".");
+    noneOpen();
+  }
   const all = (dir: string): Map<string, string> => {
     const device = Object.assign(Object.create(Device.prototype) as Device, { dir });
     return new Map(device.files().filter((file) => !file.endsWith(".tmp")).map((file): [string, string] => {
@@ -390,7 +420,7 @@ async function check(round: number): Promise<void> {
   assert.doesNotMatch(server.git(`${name}.git`, "cat-file", "--batch-all-objects", "--batch"), /not for anybody else/);
   const there = new Set([...want.values()].flatMap(wordsOf));
   // The person at the terminal goes to another branch now and then. What is synced there is on that branch.
-  wordsOf(server.git(`${name}.git`, "log", "-p", "--branches", "--not", "main")).forEach((word) => there.add(word));
+  wordsOf(server.git(`${name}.git`, "--attr-source=main", "log", "-p", "--branches", "--not", "main")).forEach((word) => there.add(word));
   const lost = [...written].filter((word) => !there.has(word) && !released.has(word));
   assert.deepEqual(lost, [], `lost in round ${round}`);
   count("checked");

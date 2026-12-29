@@ -2,6 +2,7 @@
 //   node tests/soak-sync.ts git <vault>
 //   node tests/soak-sync.ts plugin <vault> <address>   without git, on a computer
 //   node tests/soak-sync.ts phone <vault> <address>    without git, and without a word for links
+// SEAL is the key for encrypted files, for the ways without git.
 // The conflicts that the sync stops at are settled by the way that SETTLE names, and it syncs again.
 import { type Choice, conflictsOf, resolve, sync, type SyncOptions, type SyncResult } from "../src/git/sync.ts";
 import { remoteOf } from "../src/git/protocol.ts";
@@ -36,6 +37,7 @@ if (way === "git") {
     composeNames: process.platform === "darwin",
     maxFileBytes: 1024 * 1024,
     batchBytes: 1024 * 1024,
+    sealKey: process.env["SEAL"],
   };
   run = () => sync(options);
   settleAll = async (choice) => resolve(options, new Map((await conflictsOf(options)).map(({ path }) => [path, choice])));

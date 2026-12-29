@@ -37,8 +37,8 @@ Where it has run:
 | --- | --- |
 | macOS | Obsidian 1.12.4 and 1.16.2, with git and without |
 | Windows 11 | Obsidian 1.12.4 and 1.16.2, with Git for Windows and without |
-| Linux (Debian 12, on x86-64 and on ARM) | Obsidian 1.12.4 and 1.16.2, with git and without |
-| Android | the app 1.12.4 and 1.16.2 on an emulated tablet. A tablet that one holds in a hand ran an earlier version, for a first sync of a real vault |
+| Linux (Debian 12, on x86-64 and on ARM) | Obsidian 1.12.4 and 1.16.2, with git and without, and 1.12.7 without |
+| Android | the app 1.12.4, 1.15.1 and 1.16.2 on an emulated tablet. A tablet that one holds in a hand ran an earlier version, for a first sync of a real vault |
 | iPhone, iPad | not at all. How they keep the letters of a name was tried on a Mac |
 | git | 2.25, 2.29, 2.37, 2.40 and 2.98 on a Mac, 2.39 and 2.54 on Linux, 2.56 on Windows |
 | GitHub | a private repository, over SSH and over HTTPS with a token, with files on both sides of its limit of 100 MB. Four devices, among them a phone that was played from a terminal, synced one after the other and at the same time |
@@ -157,6 +157,45 @@ Up to 0.12.1 a computer followed links: what a link pointed to went to the repos
 - A tracked file above the limit that gets another name on the device keeps what the repository has for it, under the new name. It is too large to be read, so it is known by its size: a new file above the limit that has, to the byte, the size of a tracked file that is gone is taken for that file.
 - A file above the limit that the vault holds before it was ever synced, and that the repository has under the same name, is no new file. If it has the size of the one of the repository to the byte, it is taken for that file. If it has another size, the one of the repository takes its place at a first sync, where its size is known. Otherwise both stay as they are, and every sync says so.
 - A file of the repository above the limit that cannot come, under a name that the vault holds a file of: both stay as they are, and every sync says so. If the vault changed its file too, the sync stops at it. "Keep the repository's" takes the version of the repository in pieces where it can come so, and says that it is too large where it cannot.
+
+## Encrypted files
+
+A repository can hold some of its files encrypted, while every device has them as they are. It is done in the way of [git-crypt](https://github.com/AGWA/git-crypt), which is what a computer needs for it. A phone, and a computer without git, need nothing but the key: there the plugin does it itself, and what it writes is the same to the byte.
+
+Which files those are is said in `.gitattributes`, by any pattern that git knows there:
+
+```
+Diary/*.md filter=git-crypt diff=git-crypt
+```
+
+**Turning it on.** First bring all your devices to a version that knows of this (0.14.0). An older one takes an encrypted file for a file like any other: it writes it into the vault as it is in the repository, and **sends a new file of such a pattern as it is, for everybody to read who can read the repository**. The first sync of a new version with the key puts right what the vault holds. What was sent stays in the history.
+
+1. On a computer, in the repository: `git-crypt init`. Write the lines into `.gitattributes`, then `git add --renormalize .`, and commit both. `git-crypt status` says which files are encrypted. An empty file is not.
+2. `git-crypt export-key - | base64` writes the key as text. **Keep it where you find it again without this repository**, such as in a password manager, and not only in a file that it encrypts.
+3. On a phone, put that text into "Key" in the settings of the plugin. It is kept in the secret storage of Obsidian, as the token is, and is not synced.
+4. On another computer: `git-crypt unlock <file of the key>`. Where git does the sync, the key in the settings is not used.
+
+The first files have to be encrypted by a computer. As long as the repository holds none, a device without git leaves the files of such a pattern as they are on both sides, since it has nothing to tell by whether its key is the right one.
+
+**What a device without git does then:**
+
+- Without a key, or with another one than that of the repository, it leaves these files as they are on both sides, and says so after each sync. Everything else is synced. Nothing is sent as it is because a key is missing.
+- A file that was encrypted once stays so, also where its line in `.gitattributes` gets lost on the device. It ends when a computer sends the file as it is.
+- What cannot be decrypted, as it is cut off or damaged, does not get into the vault. You are told, and the rest goes on.
+- What both sides changed is put together as in any other note, and you are asked where that cannot be. Git by itself does not do so on a computer: to it, two encrypted files are two files that differ, unless it is given a merge driver that decrypts them first.
+- An encrypted file above the limit for large files is left out, as it cannot come in pieces.
+- It has one key. Files of a second key, one with a name (`filter=git-crypt-<name>`), are left as they are.
+
+On a computer with git, a sync stops where these files would go as they are because the repository was not unlocked, and it goes by the `.gitattributes` that come with it as well as by those that are there. Git itself does neither: it commits them as they are, without a word. What you stage or commit yourself is as git has it, and goes so.
+
+**If the key is lost** on all devices, nobody can read what the repository holds of these files, and nothing brings it back. What is in the vaults is not encrypted, so any vault that still has the files is what to begin anew with.
+
+**What it does not protect:**
+
+- What the repository held before. The old commits have the files as they were. To be rid of that, change what was secret, or have the history rewritten and the old commits removed by the host.
+- Names, sizes, and when a file changed. Anyone can also see that a file is again what it was before, since the same text is always encrypted to the same bytes.
+- The devices. In the vault the files are as they are, for Obsidian, its other plugins and every program that can read the vault. The key lies in the folder of git on a computer.
+- Against a key that got out. There is no way to take a key back: it opens all that was ever encrypted with it.
 
 ## Trying it
 

@@ -6,14 +6,14 @@ import { githubLargeBlob, githubSizes, parseGitHub } from "./git/github.ts";
 import { type Http } from "./git/http.ts";
 import { MODE_LINK, objectId } from "./git/objects.ts";
 import { ownHttp } from "./git/own.ts";
-import { parsePack } from "./git/pack.ts";
-import { fetchPack, lsRefs, type Remote, remoteOf } from "./git/protocol.ts";
+import { lsRefs, type Remote, remoteOf } from "./git/protocol.ts";
 import { Repository, type RepositoryOptions } from "./git/repository.ts";
 import {
   CancelledError,
   type Choice,
   type Conflict,
   conflictsOf,
+  contentsOf,
   type LocalChange,
   type LocalChanges,
   localChanges,
@@ -273,10 +273,10 @@ export default class PiecemealGitPlugin extends Plugin {
     return { remote: remoteOf(url), http: ownHttp({ ...git, address: git.address }, obsidianHttp, computer.run) };
   }
 
-  /** The token that the settings name, if the device has it. */
-  private token(): string | undefined {
-    const { tokenSecret } = this.used;
-    return (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
+  /** What the settings name of the secret storage of Obsidian, if the device has it. */
+  private secret(key: "tokenSecret" | "sealSecret"): string | undefined {
+    const name = this.used[key];
+    return (name === "" ? null : this.app.secretStorage.getSecret(name)) || undefined;
   }
 
   /**
@@ -285,7 +285,7 @@ export default class PiecemealGitPlugin extends Plugin {
    */
   connection(): { remote: Remote; http: Http; token?: string; asGit: boolean } {
     const { url } = this.used;
-    const token = this.token();
+    const token = this.secret("tokenSecret");
     // A token is for HTTPS, and is of no use for an address that only ssh knows
     const way = !sameAddress(url, gitAddress(this.git)) || (token !== undefined && /^https?:/.test(url)) ? null : this.gitWay();
     return way === null ? { remote: remoteOf(url, token), http: obsidianHttp, token, asGit: false } : { ...way, asGit: true };
@@ -561,6 +561,7 @@ export default class PiecemealGitPlugin extends Plugin {
         email: authorEmail !== "" ? authorEmail : "piecemeal-git@users.noreply.github.com",
       },
       trimNotes,
+      sealKey: this.secret("sealSecret"),
       // The size of a file is a choice of a person on a phone, which has little to hold one with
       ...(this.computer === null
         ? { maxFileBytes: maxFileMB * MB, batchBytes: BATCH_BYTES }
@@ -575,10 +576,7 @@ export default class PiecemealGitPlugin extends Plugin {
       conflicts: () => conflictsOf(options),
       resolve: (choices, beforeWrite) => resolve({ ...options, beforeWrite }, choices),
       revert: (changes, beforeWrite) => revert({ ...options, beforeWrite }, changes),
-      contents: async (files) => {
-        const pack = await fetchPack(http, remote, { wants: [...new Set(files.map(({ oid }) => oid))] });
-        return new Map((await parsePack(pack, undefined, options.apart)).filter(({ type }) => type === "blob").map(({ oid, data }) => [oid, data]));
-      },
+      contents: (files) => contentsOf(options, files),
       branches: async () => {
         const { heads, head } = await lsRefs(http, remote);
         const nameOf = (ref: string): string => ref.slice("refs/heads/".length);
@@ -591,7 +589,7 @@ export default class PiecemealGitPlugin extends Plugin {
   private wayOfGit({ disk, dir, ssh }: Computer, { git, version }: GitProgram): Way {
     const { url } = this.used;
     const fs = this.vaultFiles();
-    const token = this.token();
+    const token = this.secret("tokenSecret");
     const remote = remoteOf(url, token);
     const repository = (more: Partial<RepositoryOptions> = {}): Repository =>
       new Repository({
@@ -1297,7 +1295,7 @@ export default class PiecemealGitPlugin extends Plugin {
         await this.loadConflicts();
       }
       // A file that stays as it is because the version of the repository is too large to come can be one that was changed here
-      if (result.conflicts.length === 0 && result.busy.length === 0 && result.refused.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0) {
+      if (result.conflicts.length === 0 && result.busy.length === 0 && result.refused.length === 0 && result.tooLargeChanged.length === 0 && result.tooLargeThere.length === 0 && result.locked.length === 0) {
         // All that was changed here is sent, so there is nothing left that differs: known without a look at the vault
         this.changes = [];
         this.looked = true;

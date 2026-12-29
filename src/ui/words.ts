@@ -129,6 +129,12 @@ export function concerns(result: SyncResult): string[] {
       `Named like another file but for capital letters, which this device cannot tell apart, and left out of the vault: ${list(result.sameName)}.`,
     );
   }
+  if (result.locked.length > 0) {
+    lines.push(`Encrypted in the repository, and without a key on this device that opens them: ${list(result.locked)}. They stay as they are on both sides. Give the key in the settings.`);
+  }
+  if (result.damaged.length > 0) {
+    lines.push(`Damaged in the repository, so that they cannot be decrypted: ${list(result.damaged)}. This vault stays as it is there. A version from before is in the history of the repository.`);
+  }
   // A file that changed while the sync ran is not told here: the next sync takes care of it by itself
   return lines;
 }

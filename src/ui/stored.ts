@@ -12,6 +12,8 @@ export interface Settings {
   branch: string;
   /** The name under which the token is kept in the secret storage of Obsidian */
   tokenSecret: string;
+  /** The name under which the key for encrypted files is kept there */
+  sealSecret: string;
   /** Who the commits of this device are by */
   authorName: string;
   authorEmail: string;
@@ -37,6 +39,7 @@ export const DEFAULTS: Settings = {
   url: "",
   branch: "",
   tokenSecret: "",
+  sealSecret: "",
   authorName: "",
   authorEmail: "",
   device: "",
