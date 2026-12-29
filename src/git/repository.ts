@@ -8,7 +8,7 @@ import { merge3 } from "./merge.ts";
 import { MODE_FILE, MODE_LINK, modeOfLinkFile, objectId } from "./objects.ts";
 import { RejectedError } from "./protocol.ts";
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
-import { ATTRIBUTES } from "./seal.ts";
+import { ATTRIBUTES, isSealed, strayCopy } from "./seal.ts";
 import {
   batches,
   becameLinks,
@@ -107,6 +107,9 @@ interface Kept {
   /** What the server does not take for its size */
   refused?: Refused;
 }
+
+/** The filters of git-crypt: the one without a name, and those of keys with one */
+const SEALED = /^git-crypt(?:-|$)/;
 
 /** The `.gitattributes` among these files. */
 function attributesIn(files: Entries): Entries {
@@ -821,19 +824,42 @@ export class Repository {
    * nothing of that itself, and commits them as they are.
    */
   private async sealed(at: Opened, paths: string[], head: Entries, theirs: Entries): Promise<Map<string, string>> {
-    const isSealed = ([, filter]: [string, string]): boolean => /^git-crypt(?:-|$)/.test(filter);
     const here = await this.filters(paths);
-    let coming = new Map<string, string>();
-    const rules = attributesIn(theirs);
-    if ([...rules].some(([path, entry]) => !same(entry, head.get(path)))) {
-      await this.tree(at, rules, null);
-      coming = new Map([...(await this.filters(paths, `${at.place}/tree`))].filter((one) => isSealed(one) && here.get(one[0]) !== one[1]));
-    }
-    const open = [...here, ...coming].filter((one) => isSealed(one) && !at.config.has(`filter.${one[1]}.clean`)).map(([path]) => path);
+    const areNew = [...attributesIn(theirs)].some(([path, entry]) => !same(entry, head.get(path)));
+    const coming = new Map([...(areNew ? await this.sealedIn(at, theirs, paths) : [])].filter(([path, filter]) => here.get(path) !== filter));
+    const open = [...here, ...coming].filter(([, filter]) => SEALED.test(filter) && !at.config.has(`filter.${filter}.clean`)).map(([path]) => path);
     if (open.length > 0) {
       throw new NotNowError(`These files are to be encrypted, and git on this computer has no key for that, so it would send them as they are: ${open.slice(0, 5).join(", ")}. Nothing was synced. Unlock the repository with git-crypt first.`);
     }
     return coming;
+  }
+
+  /** Those of the paths that are encrypted by the `.gitattributes` among these files, with their filters. */
+  private async sealedIn(at: Opened, files: Entries, paths: string[]): Promise<Map<string, string>> {
+    const rules = attributesIn(files);
+    if (rules.size === 0 || paths.length === 0) {
+      return new Map();
+    }
+    await this.tree(at, rules, null);
+    return new Map([...(await this.filters(paths, `${at.place}/tree`))].filter(([, filter]) => SEALED.test(filter)));
+  }
+
+  /**
+   * True where git put what one side made of a file under the name that the other side gave it, and only one of the
+   * two names is encrypted: it takes over what the repository holds as it is.
+   */
+  private async strays(at: Opened, files: Entries, sides: Entries[]): Promise<boolean> {
+    if (attributesIn(files).size === 0) {
+      return false;
+    }
+    const made = [...files].filter(([path, entry]) => isFile(entry) && !sides.some((side) => same(side.get(path), entry)));
+    const sealed = await this.sealedIn(at, files, made.map(([path]) => path));
+    for (const [path, { oid }] of made) {
+      if (isSealed((await this.git.do(["cat-file", "blob", oid])).out) !== sealed.has(path)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // --- Trees and commits ------------------------------------------------------
@@ -999,7 +1025,7 @@ export class Repository {
         }
       }
       const merged = whole === null ? null : await this.mergeTrees(whole, true);
-      if (merged !== null && merged.conflicts.size === 0 && ![...doubt].some((path) => both.includes(path))) {
+      if (merged !== null && merged.conflicts.size === 0 && ![...doubt].some((path) => both.includes(path)) && !(await this.strays(at, merged.files, [ours, theirs]))) {
         // Git found its way through all of it, also where a file got another name on one side and other lines on the other
         joined = merged.files;
         both.length = 0;
@@ -1032,15 +1058,22 @@ export class Repository {
     // A name that is a file on one side and a folder on the other: what is here keeps it, and what the repository has goes beside it
     const folders = foldersOf(joined.keys());
     const taken = (path: string): boolean => joined.has(path) || folders.has(path);
+    const moved: SyncResult["clashes"] = [];
     for (const path of [...joined.keys()].filter((name) => folders.has(name)).sort()) {
       const beside = conflictPath(path, now, taken);
       for (const from of ours.has(path) ? [...joined.keys()].filter((name) => name.startsWith(`${path}/`)) : [path]) {
         const to = beside + from.slice(path.length);
         joined.set(to, joined.get(from)!);
         joined.delete(from);
-        result.clashes.push({ path: from, copy: to });
+        moved.push({ path: from, copy: to });
       }
     }
+    const sealed = await this.sealedIn(at, joined, moved.flatMap(({ path, copy }) => [path, copy]));
+    const stray = moved.find(({ path, copy }) => sealed.get(path) !== sealed.get(copy));
+    if (stray !== undefined) {
+      throw new NotNowError(strayCopy(stray.path, stray.copy));
+    }
+    result.clashes.push(...moved);
     return { joined, conflicts, replaced };
   }
 

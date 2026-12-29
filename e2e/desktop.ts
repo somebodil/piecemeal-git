@@ -329,7 +329,8 @@ const PARTS: Record<string, () => Promise<void>> = {
         plugin.openDiff(plugin.changes.find((c) => c.path === "long.md"));
         // The rows are drawn as they come into sight
         for (let i = 0; i < 600 && !document.querySelector(".piecemeal-git-diff")?.textContent.includes("changed late"); i++) await sleep(50);
-        const said = document.querySelector(".piecemeal-git-modal, .modal")?.innerText ?? "";
+        // Not innerText: that leaves out what is drawn a moment later
+        const said = document.querySelector(".piecemeal-git-diff")?.textContent ?? "";
         window.closeDialogs();
         return said;`),
     );

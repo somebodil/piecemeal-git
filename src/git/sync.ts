@@ -22,7 +22,7 @@ import {
 import { parsePack, writePack } from "./pack.ts";
 import { capabilities, fetchPack, lsRefs, objectSizes, push, RejectedError, type Remote, RemoteError, ZERO_OID } from "./protocol.ts";
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
-import { ATTRIBUTES, attributesOf, isSealed, readKey, SealError, Seals } from "./seal.ts";
+import { ATTRIBUTES, attributesOf, isSealed, readKey, SealError, Seals, strayCopy } from "./seal.ts";
 import { ObjectStore } from "./store.ts";
 import { isNote, trimNote } from "./trim.ts";
 import { type Apart } from "./zlib.ts";
@@ -2377,6 +2377,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const entry = target.get(from);
       if (entry === undefined) {
         return;
+      }
+      if (seals.keyNameOf(from) !== seals.keyNameOf(to)) {
+        throw new Error(strayCopy(from, to));
       }
       target.delete(from);
       target.set(to, entry);

@@ -460,6 +460,54 @@ describe("the same on a computer, where git does the work", () => {
     assert.deepEqual(await Promise.all([...names, "open.md"].map((name) => w.b.read(name))), [`${SECRET}\n`, `${SECRET}\n`, "for everybody\n"]);
   });
 
+  for (const [from, to] of [["s-x.md", "x.md"], ["x.md", "s-x.md"]]) {
+    it(`does not put what was changed in ${from} under ${to}, the name that the other side gave it`, async () => {
+      const w = await world({ "a.md": "a\n" });
+      unlock(w.a);
+      unlock(w.b);
+      await w.b.write(".gitattributes", RULES);
+      await w.b.write(from, TEXT);
+      send(w.b, "start");
+      pull(w.a);
+      w.b.git("mv", from, to);
+      w.b.git("add", "--renormalize", ".");
+      send(w.b, "another name");
+      await w.a.write(from, `${TEXT}from here\n`);
+      assert.deepEqual((await w.sync()).conflicts, []);
+      pull(w.b);
+      // The change wins over the removal, and the new name is there too
+      for (const computer of [w.a, w.b]) {
+        assert.deepEqual([await computer.read(from), await computer.read(to), computer.git("status", "--porcelain")], [`${TEXT}from here\n`, TEXT, ""]);
+      }
+      const isEncrypted = (file: string): boolean => blobThere(w, file).subarray(0, 10).toString("latin1") === "\0GITCRYPT\0";
+      assert.deepEqual([isEncrypted("s-x.md"), isEncrypted("x.md")], [true, false]);
+    });
+  }
+
+  it("stops at a copy that would not be encrypted as its file is, as does a phone", async () => {
+    const w = await world({ "a.md": "a\n" });
+    unlock(w.a);
+    unlock(w.b);
+    const p = newPhone(w);
+    await w.b.write(".gitattributes", "/secret/** filter=git-crypt -diff\n");
+    await w.b.write("other.md", "o\n");
+    send(w.b, "rules");
+    pull(w.a);
+    await p.sync();
+    await w.b.write("secret/x.md", TEXT);
+    send(w.b, "a folder");
+    await w.a.write("secret", "a file\n");
+    p.write("secret", "a file\n");
+    await assert.rejects(w.sync(), /only one of secret\/x\.md and secret \(conflict [^)]*\)\/x\.md/);
+    await assert.rejects(p.sync(), /only one of secret\/x\.md and secret \(conflict [^)]*\)\/x\.md/);
+    unlinkSync(path.join(w.a.dir, "secret"));
+    unlinkSync(path.join(p.dir, "secret"));
+    await w.sync();
+    await p.sync();
+    assert.deepEqual([await w.a.read("secret/x.md"), p.read("secret/x.md")], [TEXT, TEXT]);
+    await tight(w, "secret/x.md");
+  });
+
   it("sends nothing as it is where git was not told how to encrypt", async () => {
     const w = await sealedWorld();
     pull(w.a);

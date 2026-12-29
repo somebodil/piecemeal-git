@@ -167,6 +167,11 @@ export function filterRules(gitattributes: string, macros = new Map<string, stri
   return (path) => rules.find(({ fits }) => fits(plainName(path)))?.filter;
 }
 
+/** What is said where a copy beside a file would not be encrypted as the file is, or the other way round. */
+export function strayCopy(path: string, copy: string): string {
+  return `A name is a file on one side and a folder on the other, and only one of ${path} and ${copy}, the name that it would get beside it, is to be encrypted. Nothing was synced. Give the file or the folder another name, and sync again.`;
+}
+
 /** The name of the filter of git-crypt, which has the name of the key after it where that has one */
 const FILTER = /^git-crypt(?:-(.+))?$/;
 

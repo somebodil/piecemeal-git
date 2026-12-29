@@ -365,10 +365,10 @@ async function quiet(device: Device): Promise<void> {
   throw new Error(`${device.name} does not come to rest (${device.way === "git" ? `${device.git("status", "--porcelain", "-b")} ${device.git("log", "--oneline", "-5", "--all")}` : ""}): ${last}`);
 }
 
-/** No commit since then holds a note of that folder as it is, unless it was so before. */
+/** No commit since then holds a note of that folder as it is, unless it was so before. A link is no note: git encrypts none. */
 function noneOpen(): void {
   const git = (...args: string[]): string[] => server.git(`${name}.git`, "-c", "core.quotepath=false", ...args).split("\n");
-  const notes = (...from: string[]): string[] => git(...from).flatMap((line) => /^(?::\d+ \d+ \w+ )?(?:100\d+ blob )?([0-9a-f]{40})(?: \w)?\t일기\/[^/]*\.md$/.exec(line)?.[1] ?? []);
+  const notes = (...from: string[]): string[] => git(...from).flatMap((line) => /^(?::\d+ 100\d+ \w+ )?(?:100\d+ blob )?([0-9a-f]{40})(?: \w)?\t일기\/[^/]*\.md$/.exec(line)?.[1] ?? []);
   const before = new Set(notes("ls-tree", "-r", sealedSince));
   const after = notes("log", "-m", "--raw", "--no-renames", "--no-abbrev", "--format=", "--diff-filter=AM", "--all", "--not", sealedSince);
   const open = [...new Set(after)].filter((oid) => !before.has(oid) && !server.git(`${name}.git`, "cat-file", "blob", oid).startsWith("\0GITCRYPT\0"));
@@ -402,8 +402,20 @@ async function check(round: number): Promise<void> {
     }).sort(([a], [b]) => (a < b ? -1 : 1)));
   };
   const want = all(fresh);
+  // Where the repository has a link by the name of an encrypted note, a device without git leaves what it holds
+  const left = isSealed ? [...want.keys()].filter((file) => /^일기\/[^/]*\.md$/.test(file) && lstatSync(path.join(fresh, file)).isSymbolicLink()) : [];
+  const there = new Set([...want.values()].flatMap(wordsOf));
   for (const device of devices) {
-    assert.deepEqual(all(device.dir), want, `${device.name} holds something else`);
+    const holds = all(device.dir);
+    const own = device.way === "plugin" || device.way === "phone";
+    if (own) {
+      for (const file of left) {
+        wordsOf(holds.get(file) ?? "").forEach((word) => there.add(word));
+        holds.delete(file);
+        count("links left");
+      }
+    }
+    assert.deepEqual(holds, new Map([...want].filter(([file]) => !own || !left.includes(file))), `${device.name} holds something else`);
     if (device.way === "git" || device.way === "person") {
       const said = device.git("fsck", "--no-dangling");
       assert.doesNotMatch(said, /error|missing|corrupt/);
@@ -418,7 +430,6 @@ async function check(round: number): Promise<void> {
   assert.deepEqual([readdirSync(OUT).sort(), readdirSync(path.join(OUT, "b"))], [["b", "secret.md"], ["note 2.md"]]);
   assert.deepEqual([readFileSync(path.join(OUT, "secret.md"), "utf8"), readFileSync(path.join(OUT, "b/note 2.md"), "utf8")], [SECRET, SECRET]);
   assert.doesNotMatch(server.git(`${name}.git`, "cat-file", "--batch-all-objects", "--batch"), /not for anybody else/);
-  const there = new Set([...want.values()].flatMap(wordsOf));
   // The person at the terminal goes to another branch now and then. What is synced there is on that branch.
   wordsOf(server.git(`${name}.git`, "--attr-source=main", "log", "-p", "--branches", "--not", "main")).forEach((word) => there.add(word));
   const lost = [...written].filter((word) => !there.has(word) && !released.has(word));

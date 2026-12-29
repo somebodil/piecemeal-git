@@ -185,8 +185,11 @@ The first files have to be encrypted by a computer. As long as the repository ho
 - What both sides changed is put together as in any other note, and you are asked where that cannot be. Git by itself does not do so on a computer: to it, two encrypted files are two files that differ, unless it is given a merge driver that decrypts them first.
 - An encrypted file above the limit for large files is left out, as it cannot come in pieces.
 - It has one key. Files of a second key, one with a name (`filter=git-crypt-<name>`), are left as they are.
+- A link by the name of such a file is left as it is on both sides: git does not encrypt links.
 
 On a computer with git, a sync stops where these files would go as they are because the repository was not unlocked, and it goes by the `.gitattributes` that come with it as well as by those that are there. Git itself does neither: it commits them as they are, without a word. What you stage or commit yourself is as git has it, and goes so.
+
+Where a file and a folder have the same name, the file gets another one (`name (conflict …)`). If the pattern does not fit the new name, the sync stops and says so, on every device, since the file would go as it is. Rename one of the two, and sync again.
 
 **If the key is lost** on all devices, nobody can read what the repository holds of these files, and nothing brings it back. What is in the vaults is not encrypted, so any vault that still has the files is what to begin anew with.
 
