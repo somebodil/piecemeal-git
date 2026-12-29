@@ -285,6 +285,14 @@ describe("a repository that holds some of its files encrypted", () => {
   it("stops for a key that is none", async () => {
     const w = await sealedWorld();
     await assert.rejects(newPhone(w, "not a key").sync(), /not one that git-crypt wrote/);
+    // Also where nothing is encrypted yet, and nothing is to be synced
+    const plain = await world({ "a.md": "a\n" });
+    const p = newPhone(plain);
+    await p.sync();
+    for (const key of ["not a key", KEYS.key.slice(0, -8), KEYS.key.slice(8)]) {
+      await assert.rejects(p.sync({ sealKey: key }), /not one that git-crypt wrote/);
+    }
+    assert.deepEqual((await p.sync({ sealKey: `${KEYS.key.slice(0, 60)}\n${KEYS.key.slice(60)}\n` })).locked, []);
   });
 
   it("goes on when the repository begins to encrypt a note that the phone has", async () => {
