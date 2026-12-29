@@ -1,6 +1,7 @@
 import { decode, encode } from "./bytes.ts";
+import { followed } from "./config.ts";
 import { type Disk, type Seen } from "./disk.ts";
-import { folderOf, type Fs, join } from "./fs.ts";
+import { folderOf, foldersOf, type Fs, join } from "./fs.ts";
 import { type Git, GitError, isAtLeast, parseEntries, parseStatus, type Status } from "./git.ts";
 import { mergeIgnore, takeOver } from "./ignore.ts";
 import { merge3 } from "./merge.ts";
@@ -8,7 +9,9 @@ import { MODE_FILE, MODE_LINK, modeOfLinkFile, objectId } from "./objects.ts";
 import { RejectedError } from "./protocol.ts";
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
 import {
+  batches,
   becameLinks,
+  byPath,
   CancelledError,
   type Choice,
   type Conflict,
@@ -23,6 +26,7 @@ import {
   type Plan,
   removeEmptied,
   same,
+  sameFiles,
   type SyncOptions,
   type SyncResult,
 } from "./sync.ts";
@@ -183,7 +187,14 @@ const isLocked = (error: unknown): boolean => error instanceof GitError && /\.lo
 const rangeOf = (of: string, beside: string | null): string[] => [of, ...(beside === null ? [] : [`^${beside}`])];
 const isInside = (path: string, dirs: string[]): boolean => dirs.some((dir) => path.startsWith(`${dir}/`));
 
-const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+/** Paths as git reads them from its input */
+const toLines = (paths: string[]): string => paths.map((path) => `${path}\0`).join("");
+
+/** What `git update-index --index-info` reads to give a file of the index another content, or without one, to take it out. An id has as many digits as `like`. */
+const indexLine = (path: string, entry: Entry | null | undefined, like: string): string => (entry ? `${entry.mode} ${entry.oid}` : `0 ${"0".repeat(like.length)}`) + `\t${path}\0`;
+
+/** True for a setting of git that is on, as git reads it */
+const isOn = (config: Map<string, string>, name: string): boolean => ["true", "yes", "on", "1"].includes((config.get(name) ?? "").toLowerCase());
 
 /** Listens to what git says of how far a step of it is, in percents. */
 function percentOf(step: RegExp, tell: (percent: number) => void): (text: string) => void {
@@ -280,19 +291,17 @@ export class Repository {
         throw new NotNowError(`The repository of this vault is in the middle of ${what}. Finish it with git, or abort it, and sync again.`);
       }
     }
-    const symbolic = await git.do(["symbolic-ref", "-q", "HEAD"], { ok: [0, 1] });
-    const ref = decode(symbolic.out).trim();
+    const ref = await this.branch();
     if (toSync && !ref.startsWith("refs/heads/")) {
       throw new NotNowError("No branch is checked out in the repository of this vault (a detached HEAD). Switch to a branch with git, and sync again.");
     }
-    const head = await git.do(["rev-parse", "-q", "--verify", "HEAD^{commit}"], { ok: [0, 1] });
+    const head = await this.oidOf("HEAD");
     const config = new Map<string, string>();
     for (const part of await git.list(["config", "-z", "--list"])) {
       const end = part.indexOf("\n");
       config.set(end < 0 ? part : part.slice(0, end), end < 0 ? "true" : part.slice(end + 1));
     }
-    const isOn = (name: string): boolean => ["true", "yes", "on", "1"].includes((config.get(name) ?? "").toLowerCase());
-    if (toSync && isOn("core.sparsecheckout")) {
+    if (toSync && isOn(config, "core.sparsecheckout")) {
       throw new NotNowError("Only a part of the repository is checked out in this vault (a sparse checkout), which this plugin does not sync.");
     }
     const { command, program } = this.options.ssh ?? {};
@@ -305,11 +314,16 @@ export class Repository {
       gitDir,
       place,
       ref,
-      head: head.code === 0 ? decode(head.out).trim() : null,
+      head,
       shallow: shallow === "true",
-      ignoreCase: isOn("core.ignorecase"),
+      ignoreCase: isOn(config, "core.ignorecase"),
       config,
     };
+  }
+
+  /** The full name of the branch that is checked out, or "" if none is. */
+  private async branch(): Promise<string> {
+    return decode((await this.git.do(["symbolic-ref", "-q", "HEAD"], { ok: [0, 1] })).out).trim();
   }
 
   /** What waits in the repository for a person to finish it, or null. */
@@ -325,15 +339,10 @@ export class Repository {
   /** The branch of the server that the one checked out follows. */
   private async upstream({ ref, config }: Opened): Promise<Upstream> {
     const local = ref.slice("refs/heads/".length);
-    const remotes = [...config.keys()].flatMap((key) => /^remote\.(.+)\.url$/.exec(key)?.[1] ?? []);
-    const followed = config.get(`branch.${local}.remote`);
-    const follows = followed !== undefined && remotes.includes(followed);
-    // As git does for a branch that follows none: the only remote, or else "origin"
-    const remote = follows ? followed : remotes.length === 1 ? remotes[0] : "origin";
+    const { follows, remotes, remote, branch } = followed(local, config.keys(), (name) => config.get(name));
     if (!remotes.includes(remote)) {
       throw new NotNowError(`The branch ${local} follows no repository. Say with git which one it is to follow: git push -u <remote> ${local}`);
     }
-    const branch = (follows ? config.get(`branch.${local}.merge`)?.replace(/^refs\/heads\//, "") : undefined) ?? local;
     const { branch: named } = this.options;
     if (named !== undefined && named !== branch) {
       throw new NotNowError(
@@ -584,12 +593,7 @@ export class Repository {
     if (!this.git.windows) {
       return [];
     }
-    const dirs = new Set<string>();
-    for (const path of [...paths, ...found.map((one) => one.path)]) {
-      for (let dir = folderOf(path); dir !== "" && !dirs.has(dir); dir = folderOf(dir)) {
-        dirs.add(dir);
-      }
-    }
+    const dirs = foldersOf([...paths, ...found.map((one) => one.path)]);
     const asLinks = new Set(found.map(({ path }) => path));
     const junctions: string[] = [];
     await each(dirs, async (dir) => {
@@ -598,7 +602,7 @@ export class Repository {
         junctions.push(dir);
       }
     });
-    return junctions.sort(byName);
+    return junctions.sort();
   }
 
   /** Reads what the vault holds, by an index of our own that starts as the one of the person. */
@@ -687,7 +691,7 @@ export class Repository {
         }
       });
       if (large.length > 0) {
-        await this.setAside(large.sort(byName), before, theirs, found, change, aside, result);
+        await this.setAside(large.sort(), before, theirs, found, change, aside, result);
         result.refusedWhy = refused?.said;
       }
     }
@@ -710,14 +714,13 @@ export class Repository {
         isThere.add(path);
       }
     });
-    const lines = (paths: string[]): string => paths.map((path) => `${path}\0`).join("");
     // Git does not look for itself whether a file is gone where a link took the place of its folder
     const gone = [...renamed.keys(), ...[...change].filter((path) => !isThere.has(path))];
     if (gone.length > 0) {
-      await git.do(["update-index", "--force-remove", "-z", "--stdin"], { index, set: exact, input: lines(gone) });
+      await git.do(["update-index", "--force-remove", "-z", "--stdin"], { index, set: exact, input: toLines(gone) });
     }
     if (isThere.size > 0) {
-      await git.do(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { index, set: exact, input: lines([...change].filter((path) => isThere.has(path))) });
+      await git.do(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { index, set: exact, input: toLines([...change].filter((path) => isThere.has(path))) });
     }
     const vault = change.size + renamed.size === 0 ? new Map(before) : parseEntries(await git.list(["ls-files", "-s", "-z"], { index }));
     // Where git is not to make links it takes what is written into the file of one for where the link points
@@ -727,8 +730,9 @@ export class Repository {
       if (entry?.mode === MODE_LINK && entry.oid !== before.get(path)?.oid && (await this.seen(path))?.kind === "file") {
         const data = await options.fs.read(path);
         if (data !== null && modeOfLinkFile(data) !== MODE_LINK) {
-          vault.set(path, { ...entry, mode: MODE_FILE });
-          notes.push(`${MODE_FILE} ${entry.oid}\t${path}\0`);
+          const asFile = { ...entry, mode: MODE_FILE };
+          vault.set(path, asFile);
+          notes.push(indexLine(path, asFile, entry.oid));
         }
       }
     });
@@ -758,7 +762,7 @@ export class Repository {
   private async setAside(paths: string[], index: Entries, theirs: Entries, found: Status[], change: Set<string>, aside: Set<string>, result: SyncResult): Promise<void> {
     const { git } = this;
     // Large files that git keeps elsewhere (LFS) go as a few bytes
-    const kinds = await git.list(["check-attr", "-z", "--stdin", "filter"], { input: paths.map((path) => `${path}\0`).join("") });
+    const kinds = await git.list(["check-attr", "-z", "--stdin", "filter"], { input: toLines(paths) });
     const filtered = new Set<string>();
     for (let i = 0; i + 2 < kinds.length; i += 3) {
       if (!["unspecified", "unset", "set"].includes(kinds[i + 2])) {
@@ -798,13 +802,13 @@ export class Repository {
       await git.do(["read-tree", near.oid], { index });
       for (const [path, entry] of near.files) {
         if (!files.has(path)) {
-          lines.push(`0 ${"0".repeat(entry.oid.length)}\t${path}\0`);
+          lines.push(indexLine(path, null, entry.oid));
         }
       }
     }
     for (const [path, entry] of files) {
       if (!same(entry, near?.files.get(path))) {
-        lines.push(`${entry.mode} ${entry.oid}\t${path}\0`);
+        lines.push(indexLine(path, entry, entry.oid));
       }
     }
     if (lines.length > 0 || near === null) {
@@ -826,7 +830,7 @@ export class Repository {
     if (email !== "") {
       env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = email;
     }
-    const signs = ["true", "yes", "on", "1"].includes((config.get("commit.gpgsign") ?? "").toLowerCase());
+    const signs = isOn(config, "commit.gpgsign");
     return this.git.say(["commit-tree", ...(signs ? ["-S"] : []), tree, ...parents.flatMap((parent) => ["-p", parent])], { input: `${message(when)}\n`, env });
   }
 
@@ -980,14 +984,9 @@ export class Repository {
     }
 
     // A name that is a file on one side and a folder on the other: what is here keeps it, and what the repository has goes beside it
-    const folders = new Set<string>();
-    for (const path of joined.keys()) {
-      for (let dir = folderOf(path); dir !== "" && !folders.has(dir); dir = folderOf(dir)) {
-        folders.add(dir);
-      }
-    }
+    const folders = foldersOf(joined.keys());
     const taken = (path: string): boolean => joined.has(path) || folders.has(path);
-    for (const path of [...joined.keys()].filter((name) => folders.has(name)).sort(byName)) {
+    for (const path of [...joined.keys()].filter((name) => folders.has(name)).sort()) {
       const beside = conflictPath(path, now, taken);
       for (const from of ours.has(path) ? [...joined.keys()].filter((name) => name.startsWith(`${path}/`)) : [path]) {
         const to = beside + from.slice(path.length);
@@ -1134,8 +1133,7 @@ export class Repository {
       }
     }
     let scan = await this.scan(at, headFiles, theirs, kept, first, result);
-    const changed = (): boolean => scan.vault.size !== headFiles.size || [...scan.vault].some(([path, entry]) => !same(entry, headFiles.get(path)));
-    if (changed() && (await this.checkCommit(at))) {
+    if (!sameFiles(scan.vault, headFiles) && (await this.checkCommit(at))) {
       // It may have put something right in the files, and in the index that it was given
       scan = await this.scan(at, headFiles, theirs, kept, first, result);
     }
@@ -1236,7 +1234,7 @@ export class Repository {
       if (made.conflicts.size > 0) {
         const files: NonNullable<Kept["conflicts"]>["files"] = {};
         const sizes = await this.sizes([...made.conflicts].map((path) => theirs.get(path)!.oid));
-        for (const path of [...made.conflicts].sort(byName)) {
+        for (const path of [...made.conflicts].sort()) {
           const entry = theirs.get(path)!;
           files[path] = { ...entry, size: sizes.get(entry.oid) ?? null };
         }
@@ -1284,7 +1282,6 @@ export class Repository {
     // What was not committed goes on top of what the repository holds, so the history stays a line.
     // Commits of the person that the repository does not have are never made anew: they are merged.
     const nearest = theirTree !== null ? { oid: theirTree, files: theirs } : at.head !== null ? { oid: `${at.head}^{tree}`, files: headFiles } : null;
-    const isNew = (files: Entries, than: Entries): boolean => files.size !== than.size || [...files].some(([path, entry]) => !same(entry, than.get(path)));
     if (tip === null && joined.size === 0 && head === null) {
       // Nothing on either side
       return;
@@ -1331,19 +1328,19 @@ export class Repository {
         to = await make(without(joined, i), [to]);
         steps.push(to);
       }
-      to = await make(joined, [isNew(ours, mine) ? await make(ours, [head]) : head, to]);
+      to = await make(joined, [sameFiles(ours, mine) ? head : await make(ours, [head]), to]);
       steps.push(to);
     } else {
       const part = without(joined, 0);
       if (tip === null) {
-        to = head !== null && !isNew(part, mine) ? head : await make(part, head === null ? [] : [head]);
+        to = head !== null && sameFiles(part, mine) ? head : await make(part, head === null ? [] : [head]);
       } else if (head === null || baseCommit === head) {
-        to = isNew(part, theirs) ? await make(part, [tip]) : tip;
+        to = sameFiles(part, theirs) ? tip : await make(part, [tip]);
       } else if (baseCommit === tip) {
-        to = isNew(part, mine) ? await make(part, [head]) : head;
+        to = sameFiles(part, mine) ? head : await make(part, [head]);
       } else {
         const own = without(ours, 0);
-        to = await make(part, [isNew(own, mine) ? await make(own, [head]) : head, tip]);
+        to = await make(part, [sameFiles(own, mine) ? head : await make(own, [head]), tip]);
       }
       if (to !== tip && to !== steps.at(-1)) {
         steps.push(to);
@@ -1453,20 +1450,10 @@ export class Repository {
     const fresh = files.filter(({ entry }) => inVault(entry) && !has.has(entry.oid));
     const sizes = await this.sizes(fresh.map(({ entry }) => entry.oid));
     const sizeOf = ({ entry }: { entry: Entry }): number => sizes.get(entry.oid) ?? 0;
-    const out: string[][] = [];
-    let bytes = 0;
-    let counted = 0;
     // The small ones first: they go with the first commit, whatever becomes of the large ones
-    for (const file of fresh.sort((a, b) => sizeOf(a) - sizeOf(b))) {
-      if (counted > 0 && bytes + sizeOf(file) > atOnce) {
-        out.push([]);
-        bytes = 0;
-      }
-      out.at(-1)?.push(file.path);
-      bytes += sizeOf(file);
-      counted++;
-    }
-    return out;
+    return batches(fresh.sort((a, b) => sizeOf(a) - sizeOf(b)), sizeOf, atOnce)
+      .slice(1)
+      .map((files) => files.map(({ path }) => path));
   }
 
   /** How many bytes the commits up to `head` take, without what `tip` holds. */
@@ -1552,7 +1539,7 @@ export class Repository {
     await this.git.do([`--git-dir=${at.gitDir}`, `--work-tree=${stage}`, "-C", stage, "checkout-index", "-f", "-z", "--stdin"], {
       index,
       set: ["core.ignorecase=false"],
-      input: paths.map((path) => `${path}\0`).join(""),
+      input: toLines(paths),
     });
   }
 
@@ -1602,8 +1589,7 @@ export class Repository {
 
   /** Throws where another program is at work with the repository, or has moved it. */
   private async steady({ gitDir, ref, head }: Opened): Promise<void> {
-    const now = decode((await this.git.do(["symbolic-ref", "-q", "HEAD"], { ok: [0, 1] })).out).trim();
-    if (now !== ref || (await this.unfinished(gitDir)) !== null || (await this.disk.see(`${gitDir}/index.lock`)) !== null || (await this.oidOf("HEAD")) !== head) {
+    if ((await this.branch()) !== ref || (await this.unfinished(gitDir)) !== null || (await this.disk.see(`${gitDir}/index.lock`)) !== null || (await this.oidOf("HEAD")) !== head) {
       throw new NotNowError(MOVED);
     }
   }
@@ -1759,7 +1745,6 @@ export class Repository {
   private async put(from: string, path: string, over: boolean, entry: Entry): Promise<boolean> {
     const { disk } = this;
     const to = this.at(path);
-    let source = from;
     try {
       if (!over && entry.mode === MODE_LINK && (await disk.see(to)) !== null) {
         return false;
@@ -1776,7 +1761,7 @@ export class Repository {
       }
     }
     // The folder of git is on another disk: the file goes beside its place first
-    source = to + PART;
+    const source = to + PART;
     await disk.remove(source);
     await disk.copy(from, source);
     if (over || entry.mode === MODE_LINK) {
@@ -1804,17 +1789,14 @@ export class Repository {
         // What somebody staged while the sync ran stays staged
         const now = parseEntries(await git.list(["ls-files", "-s", "-z"]));
         const paths = differs.filter((path) => same(now.get(path), scan.index.get(path)));
-        const lines = paths.map((path) => {
-          const entry = joined.get(path);
-          return entry === undefined ? `0 ${"0".repeat(to.length)}\t${path}\0` : `${entry.mode} ${entry.oid}\t${path}\0`;
-        });
+        const lines = paths.map((path) => indexLine(path, joined.get(path), to));
         await git.do(["update-index", "--add", "--replace", "-z", "--index-info"], { set: ["core.ignorecase=false"], input: lines.sort().join("") });
       });
     }
     for (const flag of ["assume-unchanged", "skip-worktree"] as const) {
       const paths = [...new Set([...differs, ...scan.unflagged])].filter((path) => scan.flags.get(path) === flag && joined.has(path));
       if (paths.length > 0) {
-        await this.patiently(() => git.do(["update-index", `--${flag}`, "-z", "--stdin"], { input: paths.map((path) => `${path}\0`).join("") }));
+        await this.patiently(() => git.do(["update-index", `--${flag}`, "-z", "--stdin"], { input: toLines(paths) }));
       }
     }
     if (to !== at.head) {
@@ -1886,7 +1868,7 @@ export class Repository {
         });
       }
     });
-    return { synced: true, changes: changes.sort((a, b) => byName(a.path, b.path)) };
+    return { synced: true, changes: changes.sort(byPath) };
   }
 
   /** What the repository holds of a file, as it would be in the vault. */
@@ -1927,7 +1909,7 @@ export class Repository {
     // What was staged of them goes with the change
     const staged = parseEntries(await this.git.list(["ls-files", "-s", "-z"]));
     const lines = changes.flatMap(({ path, before }) =>
-      same(staged.get(path), before ?? undefined) ? [] : [before === null ? `0 ${"0".repeat(at.head!.length)}\t${path}\0` : `${before.mode} ${before.oid}\t${path}\0`],
+      same(staged.get(path), before ?? undefined) ? [] : [indexLine(path, before, at.head!)],
     );
     if (lines.length > 0) {
       await this.patiently(() => this.git.do(["update-index", "--add", "--replace", "-z", "--index-info"], { set: ["core.ignorecase=false"], input: lines.sort().join("") }));

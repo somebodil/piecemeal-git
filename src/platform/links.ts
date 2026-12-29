@@ -44,10 +44,7 @@ export class LinkSafeFs implements Fs {
   constructor(inner: Fs, node: Node, root: string, windows: boolean, isWatched = (): Promise<boolean> => Promise.resolve(false)) {
     this.inner = inner;
     this.node = node;
-    this.root = root.replaceAll("\\", "/").replace(/\/$/, "");
-    if (!windows) {
-      this.root = root.replace(/\/$/, "");
-    }
+    this.root = (windows ? root.replaceAll("\\", "/") : root).replace(/\/$/, "");
     this.windows = windows;
     this.isWatched = isWatched;
     if (inner.discard !== undefined) {

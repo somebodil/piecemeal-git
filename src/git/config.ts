@@ -146,6 +146,24 @@ function rewritten(address: string, values: Values): string {
 }
 
 /**
+ * The remote that a branch follows, and the branch there. As git does for one
+ * that follows none: the only remote, or else "origin", and the same name.
+ * @param names the names of all settings
+ * @param last the value of a setting that counts
+ */
+export function followed<Here extends string | undefined>(here: Here, names: Iterable<string>, last: (name: string) => string | undefined): { follows: boolean; remotes: string[]; remote: string; branch: string | Here } {
+  const remotes = [...names].flatMap((name) => /^remote\.(.+)\.url$/s.exec(name)?.[1] ?? []);
+  const named = here === undefined ? undefined : last(`branch.${here}.remote`);
+  const follows = named !== undefined && remotes.includes(named);
+  return {
+    follows,
+    remotes,
+    remote: follows ? named : remotes.length === 1 ? remotes[0] : "origin",
+    branch: (follows ? last(`branch.${here}.merge`)?.replace(/^refs\/heads\//, "") : undefined) ?? here,
+  };
+}
+
+/**
  * Reads what the settings of git say about a folder: those of the repository
  * and those of the person, from their files, since there may be no git program
  * to ask. Those of the whole computer hold nothing of this, and are not read.
@@ -172,15 +190,11 @@ export async function gitSettings(dir: string, files: ComputerFiles): Promise<Gi
   const last = (name: string): string | undefined => values.get(name)?.at(-1);
 
   const here = /^ref: refs\/heads\/(.+?)\s*$/.exec(head)?.[1];
-  const remotes = [...values.keys()].flatMap((name) => /^remote\.(.*)\.url$/s.exec(name)?.[1] ?? []);
-  const followed = here === undefined ? undefined : last(`branch.${here}.remote`);
-  const follows = followed !== undefined && remotes.includes(followed);
-  // As git does for a branch that follows none: the only remote, or else "origin"
-  const remote = follows ? followed : remotes.length === 1 ? remotes[0] : "origin";
+  const { remote, branch } = followed(here, values.keys(), last);
   const address = values.get(`remote.${remote}.url`)?.[0];
   return {
     address: address === undefined ? undefined : rewritten(address, values),
-    branch: (follows ? last(`branch.${here}.merge`)?.replace(/^refs\/heads\//, "") : undefined) ?? here,
+    branch,
     authorName: last("user.name"),
     authorEmail: last("user.email"),
     sshCommand: last("core.sshcommand"),

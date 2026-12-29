@@ -1,6 +1,6 @@
 import { decode, encode } from "./bytes.ts";
 import { type GitSettings } from "./config.ts";
-import { type Http, type HttpResponse } from "./http.ts";
+import { basicLogin, type Http } from "./http.ts";
 import { FLUSH } from "./pktline.ts";
 import { RemoteError } from "./protocol.ts";
 
@@ -41,6 +41,9 @@ export interface Ended {
   /** True if it was ended because it said nothing for too long */
   tooLong?: boolean;
 }
+
+/** What the ssh of OpenSSH is told: nobody is there to answer a question, or to see that nothing comes any more */
+export const SSH_ALONE = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"];
 
 /** Runs a program in the folder of the repository. Fails if it could not be started. */
 export type Run = (program: Program) => Promise<Ended>;
@@ -120,8 +123,8 @@ function overSsh({ host, port, path }: SshAddress, command: string | undefined, 
       program: command ?? "ssh",
       shell: command !== undefined,
       args: [
-        // Nobody is there to answer a question
-        ...["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "SendEnv=GIT_PROTOCOL"],
+        ...SSH_ALONE,
+        ...["-o", "SendEnv=GIT_PROTOCOL"],
         ...(port === undefined ? [] : ["-p", port]),
         host,
         `${service} '${path.replaceAll("'", "'\\''")}'`,
@@ -155,7 +158,7 @@ function overSsh({ host, port, path }: SshAddress, command: string | undefined, 
 
 /** Answers requests over HTTPS with the login that git keeps for the address, which git is asked for once. */
 function withLogin(address: string, http: Http, run: Run): Http {
-  const ask = async (): Promise<string | null> => {
+  const ask = async (): Promise<{ Authorization: string } | null> => {
     let ended: Ended;
     try {
       ended = await run({
@@ -175,16 +178,12 @@ function withLogin(address: string, http: Http, run: Run): Http {
         .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
     );
     const password = told.get("password");
-    return ended.code !== 0 || password === undefined ? null : `${told.get("username") ?? ""}:${password}`;
+    return ended.code !== 0 || password === undefined ? null : { Authorization: basicLogin(told.get("username") ?? "", password) };
   };
-  let login: Promise<string | null> | null = null;
-  return async (request): Promise<HttpResponse> => {
-    const pair = await (login ??= ask());
-    if (pair === null) {
-      return http(request);
-    }
-    const basic = btoa(Array.from(encode(pair), (byte) => String.fromCharCode(byte)).join(""));
-    return http({ ...request, headers: { ...request.headers, Authorization: `Basic ${basic}` } });
+  let login: ReturnType<typeof ask> | null = null;
+  return async (request) => {
+    const signedIn = await (login ??= ask());
+    return http(signedIn === null ? request : { ...request, headers: { ...request.headers, ...signedIn } });
   };
 }
 

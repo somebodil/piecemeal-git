@@ -133,19 +133,26 @@ function numbered(lines: Lines, numbers: Map<string, number>): Int32Array | null
   return out;
 }
 
+/** How many lines two texts start with alike, and how many of the rest they end with alike. */
+function alike(a: ArrayLike<number>, b: ArrayLike<number>): [head: number, tail: number] {
+  const most = Math.min(a.length, b.length);
+  let head = 0;
+  while (head < most && a[head] === b[head]) {
+    head++;
+  }
+  let tail = 0;
+  while (tail < most - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
+    tail++;
+  }
+  return [head, tail];
+}
+
 /**
  * What changed from one list of lines to another, by the shortest way to
  * turn the first into the second (Myers). Null if they are too far apart.
  */
 function diff(a: ArrayLike<number>, b: ArrayLike<number>, maxDistance = MAX_DISTANCE): Change[] | null {
-  let head = 0;
-  while (head < a.length && head < b.length && a[head] === b[head]) {
-    head++;
-  }
-  let tail = 0;
-  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
-    tail++;
-  }
+  const [head, tail] = alike(a, b);
   const n = a.length - head - tail;
   const m = b.length - head - tail;
   if (n === 0 && m === 0) {
@@ -383,17 +390,12 @@ function compare(a: Int32Array, b: Int32Array, kinds: number): { changes: Change
     if (oldEnd === oldAt && newEnd === newAt) {
       return;
     }
-    const part = diff(a.subarray(oldAt, oldEnd), b.subarray(newAt, newEnd), DIFF_DISTANCE);
+    const old = a.subarray(oldAt, oldEnd);
+    const now = b.subarray(newAt, newEnd);
+    const part = diff(old, now, DIFF_DISTANCE);
     if (part === null) {
       // Too far apart also by itself: all that lies between what the two start and end with alike
-      let head = 0;
-      while (oldAt + head < oldEnd && newAt + head < newEnd && a[oldAt + head] === b[newAt + head]) {
-        head++;
-      }
-      let tail = 0;
-      while (oldEnd - tail > oldAt + head && newEnd - tail > newAt + head && a[oldEnd - 1 - tail] === b[newEnd - 1 - tail]) {
-        tail++;
-      }
+      const [head, tail] = alike(old, now);
       changes.push({ oldStart: oldAt + head, oldEnd: oldEnd - tail, newStart: newAt + head, newEnd: newEnd - tail });
       coarse = true;
       return;

@@ -1,29 +1,19 @@
-import { type App, ButtonComponent, Modal } from "obsidian";
+import { type App, type ButtonComponent } from "obsidian";
 import { type Plan } from "../git/sync.ts";
+import { listPaths, QuestionModal } from "./ask.ts";
 import { files } from "./words.ts";
 
 /** Says what a sync is about to do, and asks if it may. */
-export class ConfirmModal extends Modal {
+export class ConfirmModal extends QuestionModal {
   private readonly plan: Plan;
-  private answer: (go: boolean) => void = () => undefined;
-  private answered = false;
 
   constructor(app: App, plan: Plan) {
     super(app);
     this.plan = plan;
   }
 
-  /** Opens the dialog. True if the person said to go on. */
-  ask(): Promise<boolean> {
-    return new Promise((resolve) => {
-      this.answer = resolve;
-      this.open();
-    });
-  }
-
-  override onOpen(): void {
+  protected override show(): void {
     const { contentEl, plan } = this;
-    this.modalEl.addClass("piecemeal-git-modal");
     const staged = plan.staged ?? [];
     this.setTitle(plan.first ? "First sync with this repository" : staged.length > 0 ? "Some of your changes are staged" : plan.links.length > 0 ? "Links take the place of files" : "This sync removes or replaces many files");
     if (staged.length > 0) {
@@ -48,13 +38,7 @@ export class ConfirmModal extends Modal {
       if (paths.length > 0) {
         const names = item.createEl("details");
         names.createEl("summary", { text: "Which" });
-        const inner = names.createEl("ul");
-        for (const path of paths.slice(0, 200)) {
-          inner.createEl("li", { text: path });
-        }
-        if (paths.length > 200) {
-          inner.createEl("li", { text: `and ${paths.length - 200} more` });
-        }
+        listPaths(names.createEl("ul"), paths, 200);
       }
     };
     /** "1 file comes", "3 files come". */
@@ -96,24 +80,9 @@ export class ConfirmModal extends Modal {
     if (plan.removeThere.length > 0) {
       row(`${say(plan.removeThere.length, "is", "are")} gone from this vault, and will be removed from the repository.`, plan.removeThere);
     }
-    const buttons = contentEl.createDiv({ cls: "piecemeal-git-buttons" });
-    new ButtonComponent(buttons).setButtonText("Not now").onClick(() => {
-      this.close();
-    });
-    new ButtonComponent(buttons)
-      .setButtonText("Sync")
-      .setCta()
-      .onClick(() => {
-        this.answered = true;
-        this.answer(true);
-        this.close();
-      });
   }
 
-  override onClose(): void {
-    this.contentEl.empty();
-    if (!this.answered) {
-      this.answer(false);
-    }
+  protected override showYes(button: ButtonComponent): void {
+    button.setButtonText("Sync").setCta();
   }
 }

@@ -20,14 +20,6 @@ export function parseGitHub(url: string): GitHubRepo | null {
   return match === null ? null : { owner: match[1], repo: match[2] };
 }
 
-function headers(token: string | undefined, extra: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = { "X-GitHub-Api-Version": "2022-11-28", ...extra };
-  if (token !== undefined && token !== "") {
-    out["Authorization"] = `Bearer ${token}`;
-  }
-  return out;
-}
-
 interface TreeResponse {
   tree: { path: string; type: string; sha: string; size?: number }[];
   truncated: boolean;
@@ -43,7 +35,7 @@ export function githubSizes(
     const response = await http({
       url: `https://api.github.com/repos/${where.owner}/${where.repo}/git/trees/${oid}${recursive ? "?recursive=1" : ""}`,
       method: "GET",
-      headers: headers(token, { Accept: "application/vnd.github+json" }),
+      headers: { "X-GitHub-Api-Version": "2022-11-28", Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     });
     if (response.status !== 200) {
       throw new Error(`GitHub: the sizes of the files could not be read (${response.status})`);
@@ -103,7 +95,7 @@ export function githubLargeBlob(
     const part = path + PART;
     await fs.remove(part);
     const encoded = file.path.split("/").map(encodeURIComponent).join("/");
-    const extra: Record<string, string> = token !== undefined && token !== "" ? { Authorization: `token ${token}` } : {};
+    const extra: Record<string, string> = token ? { Authorization: `token ${token}` } : {};
     // The id of a file is the SHA-1 of a short header and its content
     const hash = new Sha1().update(encode(`blob ${file.size}\0`));
     for (let at = 0; at < file.size; at += chunkBytes) {

@@ -1,5 +1,5 @@
 import { concat, decode, encode } from "./bytes.ts";
-import { type Http, type HttpResponse } from "./http.ts";
+import { basicLogin, type Http, type HttpResponse } from "./http.ts";
 import { DELIM, FLUSH, lineText, pkt, readPkts } from "./pktline.ts";
 
 /**
@@ -58,9 +58,7 @@ function headers(remote: Remote, extra: Record<string, string>): Record<string, 
     ...extra,
   };
   if (remote.token !== undefined && remote.token !== "") {
-    // The letters go as UTF-8, as git and curl send them
-    const pair = encode(`${remote.username ?? "x-access-token"}:${remote.token}`);
-    out["Authorization"] = `Basic ${btoa(Array.from(pair, (byte) => String.fromCharCode(byte)).join(""))}`;
+    out["Authorization"] = basicLogin(remote.username ?? "x-access-token", remote.token);
   }
   return out;
 }

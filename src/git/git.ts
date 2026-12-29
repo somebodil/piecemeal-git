@@ -1,5 +1,5 @@
 import { decode, encode } from "./bytes.ts";
-import { type Ended, type Run } from "./own.ts";
+import { type Ended, type Run, SSH_ALONE } from "./own.ts";
 
 /** The oldest git that does what is asked of it here */
 export const OLDEST_GIT = [2, 25] as const;
@@ -167,7 +167,7 @@ export class Git {
     const ssh = this.sshCommand ?? "ssh";
     // Programs that are not the one of OpenSSH do not know its options
     if (!/plink|putty|tortoise/i.test(ssh)) {
-      env["GIT_SSH_COMMAND"] = `${ssh} -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15`;
+      env["GIT_SSH_COMMAND"] = [ssh, ...SSH_ALONE].join(" ");
     }
     return Git.check(args, asked, await this.start(args, asked, env, QUIET_NETWORK_MS));
   }

@@ -1,5 +1,5 @@
 import { decode, encode } from "./bytes.ts";
-import { type FileStat, folderOf, type Fs, join } from "./fs.ts";
+import { type FileStat, folderOf, foldersOf, type Fs, join } from "./fs.ts";
 import { type Http } from "./http.ts";
 import { addToBlock, mergeIgnore, takeOver, type Verdict, verdict } from "./ignore.ts";
 import { isText, merge3 } from "./merge.ts";
@@ -412,6 +412,32 @@ export function same(a: Entry | undefined, b: Entry | undefined): boolean {
   return a === b || (a !== undefined && b !== undefined && a.oid === b.oid && a.mode === b.mode);
 }
 
+/** True if two sets of files hold the same under the same names. */
+export function sameFiles(a: Map<string, Entry>, b: Map<string, Entry>): boolean {
+  return a.size === b.size && [...a].every(([path, entry]) => same(entry, b.get(path)));
+}
+
+/** Puts things in the order of the letters of their paths. */
+export function byPath(a: { path: string }, b: { path: string }): number {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+/** Sorts things into batches of about `most` each, in their order. What is more than that is a batch by itself. */
+export function batches<T>(items: Iterable<T>, sizeOf: (item: T) => number, most: number): T[][] {
+  const out: T[][] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const size = sizeOf(item);
+    if (out.length === 0 || bytes + size > most) {
+      out.push([]);
+      bytes = 0;
+    }
+    out[out.length - 1].push(item);
+    bytes += size;
+  }
+  return out;
+}
+
 export function isFile(entry: Entry): boolean {
   return entry.mode === MODE_FILE || entry.mode === MODE_EXECUTABLE;
 }
@@ -424,11 +450,23 @@ export function inVault(entry: Entry): boolean {
   return isFile(entry) || entry.mode === MODE_LINK;
 }
 
+/** All files of a commit, by path, with the ids of its tree and of all trees inside it. */
+interface Files {
+  root: string;
+  entries: Map<string, Entry>;
+  trees: Set<string>;
+}
+
+/** The same as it is written down, with the commit. */
+interface Flat {
+  commit: string;
+  root: string;
+  entries: Record<string, Entry>;
+  trees: string[];
+}
+
 /** All files under a tree, by path, and the ids of the tree and the trees inside it. */
-async function flatten(
-  store: ObjectStore,
-  root: string,
-): Promise<{ entries: Map<string, Entry>; trees: Set<string> }> {
+async function flatten(store: ObjectStore, root: string): Promise<Files> {
   const entries = new Map<string, Entry>();
   const trees = new Set<string>();
   const todo: { oid: string; dir: string }[] = [{ oid: root, dir: "" }];
@@ -448,7 +486,7 @@ async function flatten(
       }
     }
   }
-  return { entries, trees };
+  return { root, entries, trees };
 }
 
 interface Node {
@@ -649,26 +687,22 @@ export function becameLinks(ours: Map<string, Entry>, base: Map<string, Entry>, 
   if (links.length === 0) {
     return [];
   }
-  const names = new Set(base.keys());
-  for (const path of base.keys()) {
-    for (let dir = folderOf(path); dir !== "" && !names.has(dir); dir = folderOf(dir)) {
-      names.add(dir);
-    }
-  }
-  return links.filter((path) => names.has(path));
+  const folders = foldersOf(base.keys());
+  return links.filter((path) => base.has(path) || folders.has(path));
 }
 
 /** Removes the folders that lost their last file with these files, the innermost first. One that still holds something stays. */
 export async function removeEmptied(fs: Pick<Fs, "removeDir">, paths: string[]): Promise<void> {
-  const dirs = new Set<string>();
-  for (const path of paths) {
-    for (let dir = folderOf(path); dir !== ""; dir = folderOf(dir)) {
-      dirs.add(dir);
-    }
-  }
-  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+  for (const dir of [...foldersOf(paths)].sort((a, b) => b.length - a.length)) {
     await fs.removeDir(dir);
   }
+}
+
+/** True if a file has the size and time that were noted when it was agreed on, so that it need not be read. */
+function asNoted(state: State, path: string, stat: FileStat, largest: number): boolean {
+  const noted = state.stat[path];
+  // One that is too large to read cannot be looked at again, so its size and time have to do
+  return noted !== undefined && noted.size === stat.size && noted.mtime === stat.mtime && (state.racy?.[path] !== true || stat.size > largest);
 }
 
 /** Removes a folder that holds nothing but folders, however deep. One that holds anything else stays, with all that is in it. */
@@ -709,6 +743,12 @@ async function writeAs(fs: Fs, path: string, mode: string, data: Uint8Array): Pr
   }
 }
 
+/** What the remote holds under some ids, by the ids. It may not give all of them. */
+async function fetchContents({ http, remote, apart }: SyncOptions, oids: Iterable<string>): Promise<Map<string, Uint8Array>> {
+  const pack = await fetchPack(http, remote, { wants: [...new Set(oids)] });
+  return new Map((await parsePack(pack, undefined, apart)).map(({ oid, data }) => [oid, data]));
+}
+
 /**
  * Takes changes of the vault back: a file that was changed holds again what
  * it held at the last sync, a new file goes, and one that was removed is
@@ -720,50 +760,27 @@ async function writeAs(fs: Fs, path: string, mode: string, data: Uint8Array): Pr
  *   they are because what they held is too large to be had in one piece
  */
 export async function revert(options: SyncOptions, changes: LocalChange[]): Promise<{ reverted: string[]; left: string[] }> {
-  const { fs, http, remote } = options;
+  const { fs } = options;
   const left: string[] = [];
   // What the files held is asked for first, a few megabytes at a time, and nothing is touched before it is there
-  const wanted: LocalChange[] = [];
-  for (const change of changes) {
-    if (change.before === null) {
+  const wanted = new Map<string, number>();
+  for (const { path, before, beforeSize } of changes) {
+    if (before === null) {
       continue;
     }
-    if ((change.beforeSize ?? 0) <= options.maxFileBytes) {
-      wanted.push(change);
+    if ((beforeSize ?? 0) <= options.maxFileBytes) {
+      wanted.set(before.oid, beforeSize ?? 0);
     } else {
-      left.push(change.path);
+      left.push(path);
     }
   }
   const leftAlone = new Set(left);
   const held = new Map<string, Uint8Array>();
-  let batch = new Set<string>();
-  let bytes = 0;
-  const flush = async (): Promise<void> => {
-    if (batch.size === 0) {
-      return;
+  for (const batch of batches(wanted, ([, size]) => size, options.batchBytes)) {
+    for (const [oid, data] of await fetchContents(options, batch.map(([oid]) => oid))) {
+      held.set(oid, data);
     }
-    const pack = await fetchPack(http, remote, { wants: [...batch] });
-    for (const object of await parsePack(pack, undefined, options.apart)) {
-      if (object.type === "blob") {
-        held.set(object.oid, object.data);
-      }
-    }
-    batch = new Set();
-    bytes = 0;
-  };
-  for (const change of wanted) {
-    const { oid } = change.before!;
-    if (held.has(oid) || batch.has(oid)) {
-      continue;
-    }
-    const size = change.beforeSize ?? 0;
-    if (batch.size > 0 && bytes + size > options.batchBytes) {
-      await flush();
-    }
-    batch.add(oid);
-    bytes += size;
   }
-  await flush();
 
   const touching = changes.filter((change) => !leftAlone.has(change.path)).map((change) => change.path);
   if (touching.length > 0) {
@@ -844,7 +861,7 @@ export async function conflictsOf(options: SyncOptions): Promise<Conflict[]> {
   const state = await readState(options.fs, `${options.storeDir}/state.json`);
   return Object.entries(state?.conflicts ?? {})
     .map(([path, theirs]) => ({ path, theirs: { oid: theirs.oid, mode: theirs.mode }, theirsSize: theirs.size }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    .sort(byPath);
 }
 
 /** What a file that the sync waits for is to hold: the version of the remote, the one of the vault, or what a person made of the two. */
@@ -911,29 +928,8 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
     delete waiting[path];
   };
   try {
-    /** The files that are to hold the version of the remote, and that come in one piece, a batch at a time */
-    let batch: string[] = [];
-    let bytes = 0;
-    const flush = async (): Promise<void> => {
-      if (batch.length === 0) {
-        return;
-      }
-      const pack = await fetchPack(options.http, options.remote, { wants: [...new Set(batch.map((path) => waiting[path].oid))] });
-      const byOid = new Map((await parsePack(pack, undefined, options.apart)).map((object) => [object.oid, object.data]));
-      for (const path of batch) {
-        const theirs = waiting[path];
-        const data = byOid.get(theirs.oid);
-        if (data === undefined) {
-          throw new Error(`The server did not send the repository's version of ${path}.`);
-        }
-        // What the file holds now makes room first, so that it can be had back
-        await putAway(fs, path);
-        await writeAs(fs, path, theirs.mode, data);
-        await settled(path, "theirs");
-      }
-      batch = [];
-      bytes = 0;
-    };
+    /** The files that are to hold the version of the remote, and that come in one piece */
+    const whole: string[] = [];
     for (const [path, choice] of choices) {
       const theirs = waiting[path];
       if (choice === "mine") {
@@ -951,16 +947,24 @@ export async function resolve(options: SyncOptions, choices: Map<string, Choice>
         }
         await settled(path, choice);
       } else {
-        // A size that the remote did not tell fills a batch by itself
-        const size = theirs.size ?? options.batchBytes;
-        if (batch.length > 0 && bytes + size > options.batchBytes) {
-          await flush();
-        }
-        batch.push(path);
-        bytes += size;
+        whole.push(path);
       }
     }
-    await flush();
+    // A size that the remote did not tell fills a batch by itself
+    for (const batch of batches(whole, (path) => waiting[path].size ?? options.batchBytes, options.batchBytes)) {
+      const contents = await fetchContents(options, batch.map((path) => waiting[path].oid));
+      for (const path of batch) {
+        const theirs = waiting[path];
+        const data = contents.get(theirs.oid);
+        if (data === undefined) {
+          throw new Error(`The server did not send the repository's version of ${path}.`);
+        }
+        // What the file holds now makes room first, so that it can be had back
+        await putAway(fs, path);
+        await writeAs(fs, path, theirs.mode, data);
+        await settled(path, "theirs");
+      }
+    }
   } finally {
     // What was settled before something failed stays settled
     if (Object.keys(waiting).length === 0) {
@@ -1049,6 +1053,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     return known !== undefined && folderOf(known) === dir ? known.slice(dir === "" ? 0 : dir.length + 1) : name.normalize("NFC");
   };
   const gate = new Gate(AT_ONCE);
+  /** Reads small files a few at once, and then each large one alone. */
+  const readAll = async (paths: string[], stats: Map<string, FileStat>, read: (path: string) => Promise<void>): Promise<void> => {
+    const isSmall = (path: string): boolean => stats.get(path)!.size <= SMALL_BYTES;
+    await Promise.all(paths.filter(isSmall).map((path) => gate.run(() => read(path))));
+    for (const path of paths.filter((path) => !isSmall(path))) {
+      await read(path);
+    }
+  };
   const listings = new Map<string, { files: Set<string>; dirs: Set<string> }>();
   /** The folders that are asked about or were, so that each is asked once also when two ask at the same time */
   const listingJobs = new Map<string, Promise<{ files: Set<string>; dirs: Set<string> }>>();
@@ -1235,7 +1247,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   };
 
   // --- What was agreed on last time -----------------------------------------
-  let state: State = { version: 1, url: remote.url, branch: "", commit: null, tree: {}, stat: {}, absent: {} };
+  const unsynced = (): State => ({ version: 1, url: remote.url, branch: "", commit: null, tree: {}, stat: {}, absent: {} });
+  let state = unsynced();
   const saved = await fs.read(statePath);
   /** True if there was a sync before, and what it agreed on is lost */
   let lost = false;
@@ -1277,14 +1290,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         continue;
       }
       const before = agreed.get(path);
-      const noted = state.stat[path];
       if (before === undefined) {
         changed.set(path, { path, kind: "new", before: null, beforeSize: null, size: stat.size });
-      } else if (noted !== undefined && noted.size === stat.size && noted.mtime === stat.mtime && (state.racy?.[path] !== true || stat.size > options.maxFileBytes)) {
+      } else if (asNoted(state, path, stat, options.maxFileBytes)) {
         // As it was
       } else if (stat.size > options.maxFileBytes) {
         // Too large to read: another size or time is all that tells
-        changed.set(path, { path, kind: "changed", before, beforeSize: noted?.size ?? null, size: stat.size });
+        changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: stat.size });
       } else {
         unread.push(path);
       }
@@ -1298,17 +1310,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: now.raw.length });
       }
     };
-    await Promise.all(unread.filter((path) => scanned.get(path)!.size <= SMALL_BYTES).map((path) => gate.run(() => read(path))));
-    for (const path of unread.filter((path) => scanned.get(path)!.size > SMALL_BYTES)) {
-      await read(path);
-    }
+    await readAll(unread, scanned, read);
     for (const [path, before] of agreed) {
       // What is tracked but not in the vault on purpose is not gone
       if (!seen.has(path) && state.absent[path] !== true && inVault(before) && !excluded(path, false)) {
         changed.set(path, { path, kind: "removed", before, beforeSize: state.stat[path]?.size ?? null, size: null });
       }
     }
-    local.changes = [...changed.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    local.changes = [...changed.values()].sort(byPath);
     return;
   }
 
@@ -1406,7 +1415,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // any more: held against a remote with nothing in it, it would say that every file was removed
       // there. So it is forgotten, and the vault is sent as a branch that starts anew.
       log(`the remote has no branch ${branch} any more: it starts anew from what the vault holds`);
-      state = { version: 1, url: remote.url, branch: "", commit: null, tree: {}, stat: {}, absent: {}, refused };
+      state = { ...unsynced(), refused };
     }
   }
   if (tip === null && options.dropLocal !== undefined) {
@@ -1437,13 +1446,12 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       }
     }
   };
-  const readTree = async (commitOid: string): Promise<{ entries: Map<string, Entry>; trees: Set<string>; root: string }> => {
+  const readTree = async (commitOid: string): Promise<Files> => {
     const commit = await store.read(commitOid);
     if (commit === null) {
       throw new MissingObjectError(commitOid);
     }
-    const root = parseCommit(commit.data).tree;
-    return { ...(await flatten(store, root)), root };
+    return flatten(store, parseCommit(commit.data).tree);
   };
 
   /**
@@ -1458,12 +1466,10 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   let knownTrees = new Set<string>();
   let thereRoot: string | null = null;
   if (tip !== null) {
-    // The files of a commit, as they were read from its folders the last time. A remote that
-    // has not moved is then known by one file, and not by one for each of its folders.
-    let read: { entries: Map<string, Entry>; trees: Set<string>; root: string } | null = null;
+    let read: Files | null = null;
     try {
       const kept = await fs.read(flatPath);
-      const flat = kept === null ? null : (JSON.parse(decode(kept)) as { commit: string; root: string; entries: Record<string, Entry>; trees: string[] });
+      const flat = kept === null ? null : (JSON.parse(decode(kept)) as Flat);
       if (flat !== null && flat.commit === tip && typeof flat.root === "string") {
         read = { entries: new Map(Object.entries(flat.entries)), trees: new Set(flat.trees), root: flat.root };
       }
@@ -1523,10 +1529,9 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       wants.set(t.oid, [...(wants.get(t.oid) ?? []), path]);
     }
     if (wants.size > 0) {
-      const pack = await fetchPack(http, remote, { wants: [...wants.keys()] });
-      for (const object of await parsePack(pack, undefined, options.apart)) {
-        for (const path of wants.get(object.oid) ?? []) {
-          rulesToCome.set(path, decode(object.data));
+      for (const [oid, data] of await fetchContents(options, wants.keys())) {
+        for (const path of wants.get(oid) ?? []) {
+          rulesToCome.set(path, decode(data));
         }
       }
     }
@@ -1693,20 +1698,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     }
     const skip = new Set([...tooLarge, ...dropLarge.keys(), ...largeOther.keys()]);
 
-    /** True if a file has the size and time that it had when it was agreed on, so that it need not be read */
-    const asItWas = (path: string, stat: FileStat): boolean => {
-      const before = state.stat[path];
-      return (
-        base.has(path) &&
-        before !== undefined &&
-        before.size === stat.size &&
-        before.mtime === stat.mtime &&
-        // A file that is too large to read cannot be looked at again, so its size and time have to do
-        (state.racy?.[path] !== true || stat.size > sendBytes)
-      );
-    };
-    // The files that have to be read to know what they hold: new ones, and ones that are not as they were.
-    // Small ones are read a few at once. A large one is read alone.
     /** What each of them holds, or null for one that is gone by now */
     const held = new Map<string, Entry | null>();
     const read = async (path: string): Promise<void> => {
@@ -1728,21 +1719,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       }
       held.set(path, { oid: now.oid, mode });
     };
-    {
-      const small: string[] = [];
-      const large: string[] = [];
-      for (const path of found) {
-        const stat = scanned.get(path);
-        if (stat === undefined || skip.has(path) || moved.has(path) || stat.size > sendBytes || asItWas(path, stat)) {
-          continue;
-        }
-        (stat.size <= SMALL_BYTES ? small : large).push(path);
-      }
-      await Promise.all(small.map((path) => gate.run(() => read(path))));
-      for (const path of large) {
-        await read(path);
-      }
-    }
+    const asItWas = (path: string, stat: FileStat): boolean => base.has(path) && asNoted(state, path, stat, sendBytes);
+    // The files that have to be read to know what they hold: new ones, and ones that are not as they were
+    const unread = found.filter((path) => {
+      const stat = scanned.get(path);
+      return stat !== undefined && !skip.has(path) && !moved.has(path) && stat.size <= sendBytes && !asItWas(path, stat);
+    });
+    await readAll(unread, scanned, read);
 
     for (const path of found) {
       if (skip.has(path)) {
@@ -1996,8 +1979,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   /** What the remote holds of contents, by their ids. Null where it does not give one of them. */
   const fetchTexts = async (wants: string[]): Promise<Map<string, Uint8Array> | null> => {
     try {
-      const pack = await fetchPack(http, remote, { wants: [...new Set(wants)] });
-      return new Map((await parsePack(pack, undefined, options.apart)).map((object) => [object.oid, object.data]));
+      return await fetchContents(options, wants);
     } catch (error) {
       // A remote that no longer has the text as it was, after its history was rewritten
       if (!(error instanceof RemoteError) || error instanceof RejectedError) {
@@ -2052,9 +2034,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   {
     let held = 0;
     // A few texts at a time, by their size here: what the remote holds of them is about as large again, twice
-    let batch: Both[] = [];
-    let bytes = 0;
-    const flush = async (): Promise<void> => {
+    for (const batch of batches(bothChanged, ({ path }) => 3 * (stats.get(path)?.size ?? 0), options.batchBytes)) {
       for (const [path, made] of await putTogether(batch)) {
         if (made === "busy") {
           result.busy.push(path);
@@ -2068,19 +2048,6 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           merging.set(path, fits ? made : null);
         }
       }
-      batch = [];
-      bytes = 0;
-    };
-    for (const text of bothChanged) {
-      const size = 3 * (stats.get(text.path)?.size ?? 0);
-      if (batch.length > 0 && bytes + size > options.batchBytes) {
-        await flush();
-      }
-      batch.push(text);
-      bytes += size;
-    }
-    if (batch.length > 0) {
-      await flush();
     }
   }
 
@@ -2194,12 +2161,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const removing = new Set(removeHere);
     const isHere = (path: string): boolean => present.has(path) && !removing.has(path);
     const names = new Set([...target.keys(), ...uploads]);
-    const folders = new Set<string>();
-    for (const name of names) {
-      for (let dir = folderOf(name); dir !== ""; dir = folderOf(dir)) {
-        folders.add(dir);
-      }
-    }
+    const folders = foldersOf(names);
     const taken = (path: string): boolean => paths.has(path) || names.has(path) || folders.has(path);
     /** Gives what the remote has at `from` the name `to`: in the commit, and where it is taken to */
     const move = (from: string, to: string): void => {
@@ -2247,7 +2209,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   /** True once the sync has done all that it set out to do */
   let ended = false;
   /** The commit that this device sent last in this sync, with the files that it holds, or null if it sent none */
-  let sentTree: { commit: string; root: string; entries: Record<string, Entry>; trees: string[] } | null = null;
+  let sentTree: Flat | null = null;
   const saveState = async (): Promise<void> => {
     const next: State = {
       version: 1,
@@ -2306,27 +2268,14 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     // remote ahead and simply takes what is left to take.
     /** The ids of the contents that the remote is known to have */
     const remoteHas = new Set([...there.values()].map((entry) => entry.oid));
-    const groups: string[][] = [];
-    {
-      let group: string[] = [];
-      let bytes = 0;
-      for (const path of uploads) {
-        // What the remote has already is not sent, so it does not count
-        const size = remoteHas.has(here.get(path)?.oid ?? "") ? 0 : (stats.get(path)?.size ?? 0);
-        if (group.length > 0 && bytes + size > Math.min(options.batchBytes, refused?.atOnce ?? Infinity)) {
-          groups.push(group);
-          group = [];
-          bytes = 0;
-        }
-        group.push(path);
-        bytes += size;
-      }
-      if (group.length > 0) {
-        groups.push(group);
-      }
-    }
+    const groups = batches(
+      uploads,
+      // What the remote has already is not sent, so it does not count
+      (path) => (remoteHas.has(here.get(path)?.oid ?? "") ? 0 : (stats.get(path)?.size ?? 0)),
+      Math.min(options.batchBytes, refused?.atOnce ?? Infinity),
+    );
     // Removals and files that only change their name need a commit even if no content is sent
-    if (groups.length === 0 && (target.size !== there.size || [...target].some(([path, entry]) => !same(entry, there.get(path))))) {
+    if (groups.length === 0 && !sameFiles(target, there)) {
       groups.push([]);
     }
 
@@ -2559,7 +2508,13 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         }
       };
       /** Notes that a file of the remote is in the vault now. */
-      const took = (path: string): void => {
+      const took = async (path: string, entry: Entry): Promise<void> => {
+        const stat = await fs.stat(path);
+        if (stat !== null) {
+          stats.set(path, stat);
+          seenAs.set(path, entry.oid);
+        }
+        settle(path, entry, false);
         if (dropped.has(path)) {
           result.dropped.push(path);
           return;
@@ -2596,13 +2551,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
             await makeRoom(path);
           }
           if (largeBlob !== undefined && (await put(path, entry, () => largeBlob(file, path)))) {
-            const stat = await fs.stat(path);
-            if (stat !== null) {
-              stats.set(path, stat);
-              seenAs.set(path, entry.oid);
-            }
-            settle(path, entry, false);
-            took(path);
+            await took(path, entry);
             tookOne();
             continue;
           }
@@ -2657,7 +2606,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // comes. So what is asked for without its size is noted until it is in the vault. What was asked
       // for as the app ended is asked for by itself the next time, and not again if that ends it too.
       const gettingPath = `${options.storeDir}/getting.json`;
-      const getting = options.leaveLarge === true ? {} : await readGetting(fs, gettingPath);
+      const getting = leaveLarge ? {} : await readGetting(fs, gettingPath);
       const noteGetting = async (): Promise<void> => {
         if (Object.keys(getting).length > 0) {
           await fs.write(gettingPath, encode(JSON.stringify(getting)));
@@ -2689,18 +2638,16 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         if (batch.length === 0) {
           return;
         }
-        const pack = await fetchPack(http, remote, { wants: batch });
-        const byOid = new Map((await parsePack(pack, undefined, options.apart)).map((object) => [object.oid, object]));
+        const contents = await fetchContents(options, batch);
         for (const oid of batch) {
-          const object = byOid.get(oid);
-          if (object === undefined || object.type !== "blob") {
+          const data = contents.get(oid);
+          if (data === undefined) {
             throw new Error(`fetch: the server did not send ${oid}`);
           }
           const kind = kindOf(oid);
           const before = seen.get(kind) ?? { bytes: 0, count: 0 };
-          seen.set(kind, { bytes: before.bytes + object.data.length, count: before.count + 1 });
+          seen.set(kind, { bytes: before.bytes + data.length, count: before.count + 1 });
           for (const { path, entry } of wanted.get(oid)!) {
-            const { data } = object;
             tookOne();
             // Another file of this sync may have taken the name under another spelling
             if (await clashes(path, entry)) {
@@ -2720,13 +2667,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
             if (!written) {
               continue;
             }
-            const stat = await fs.stat(path);
-            if (stat !== null) {
-              stats.set(path, stat);
-              seenAs.set(path, entry.oid);
-            }
-            settle(path, entry, false);
-            took(path);
+            await took(path, entry);
           }
         }
         batch = [];
@@ -2745,7 +2686,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           await noteGetting();
           continue;
         }
-        if (told === undefined && options.leaveLarge !== true) {
+        if (told === undefined && !leaveLarge) {
           untold.add(oid);
         }
         const size = told ?? (times > 0 ? options.batchBytes : guess(oid));

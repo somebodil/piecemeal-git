@@ -181,3 +181,14 @@ export function folderOf(path: string): string {
   const slash = path.lastIndexOf("/");
   return slash < 0 ? "" : path.slice(0, slash);
 }
+
+/** All folders that paths lie in, up to the top, which is not among them. */
+export function foldersOf(paths: Iterable<string>): Set<string> {
+  const dirs = new Set<string>();
+  for (const path of paths) {
+    for (let dir = folderOf(path); dir !== "" && !dirs.has(dir); dir = folderOf(dir)) {
+      dirs.add(dir);
+    }
+  }
+  return dirs;
+}

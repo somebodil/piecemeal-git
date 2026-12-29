@@ -50,6 +50,9 @@ const COMPUTER_BATCH_BYTES = 32 * MB;
 const KEPT_CONTENTS = 8;
 const KEPT_BYTES = 5 * MB;
 
+/** What a comparison shows for a file that is not there */
+const NOTHING = new Uint8Array(0);
+
 /** Said of a comparison where a link is one of the two */
 const OF_A_LINK = " It is a link, and what stands here is where it points.";
 
@@ -270,13 +273,19 @@ export default class PiecemealGitPlugin extends Plugin {
     return { remote: remoteOf(url), http: ownHttp({ ...git, address: git.address }, obsidianHttp, computer.run) };
   }
 
+  /** The token that the settings name, if the device has it. */
+  private token(): string | undefined {
+    const { tokenSecret } = this.used;
+    return (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
+  }
+
   /**
    * How the repository is reached: with the token, or without one as git on
    * this computer reaches it, where the repository is the one of git.
    */
   connection(): { remote: Remote; http: Http; token?: string; asGit: boolean } {
-    const { url, tokenSecret } = this.used;
-    const token = (tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret)) ?? undefined;
+    const { url } = this.used;
+    const token = this.token();
     // A token is for HTTPS, and is of no use for an address that only ssh knows
     const way = !sameAddress(url, gitAddress(this.git)) || (token !== undefined && /^https?:/.test(url)) ? null : this.gitWay();
     return way === null ? { remote: remoteOf(url, token), http: obsidianHttp, token, asGit: false } : { ...way, asGit: true };
@@ -580,10 +589,10 @@ export default class PiecemealGitPlugin extends Plugin {
 
   /** Git does the work, in the repository that the vault is. */
   private wayOfGit({ disk, dir, ssh }: Computer, { git, version }: GitProgram): Way {
-    const { url, tokenSecret } = this.used;
+    const { url } = this.used;
     const fs = this.vaultFiles();
-    const token = tokenSecret === "" ? null : this.app.secretStorage.getSecret(tokenSecret);
-    const remote = remoteOf(url, token ?? undefined);
+    const token = this.token();
+    const remote = remoteOf(url, token);
     const repository = (more: Partial<RepositoryOptions> = {}): Repository =>
       new Repository({
         ...this.common(),
@@ -597,7 +606,7 @@ export default class PiecemealGitPlugin extends Plugin {
         branch: this.config.branch === "" ? undefined : this.config.branch,
         author: { name: this.config.authorName, email: this.config.authorEmail },
         login:
-          token !== null && token !== "" && /^https?:/.test(url)
+          token && /^https?:/.test(url)
             ? { url: remote.url, username: remote.username ?? "x-access-token", password: token }
             : undefined,
         before: { dir: STORE_DIR, url: remote.url },
@@ -759,7 +768,6 @@ export default class PiecemealGitPlugin extends Plugin {
 
   /** Shows what changed in a file since the last sync, with what takes the change back: all of it, or some of it. */
   async openDiff(change: LocalChange): Promise<void> {
-    const nothing = new Uint8Array(0);
     const isLink = change.before?.mode === MODE_LINK || (await this.linkNow(change.path)) !== null;
     new DiffModal(this.app, {
       title: change.path,
@@ -771,8 +779,8 @@ export default class PiecemealGitPlugin extends Plugin {
       waiting: change.kind === "new" ? "Reading the file…" : "Asking the repository for the file as it was…",
       beforeSize: change.beforeSize,
       afterSize: change.size,
-      before: async () => (change.before === null ? nothing : (await this.fromRepository([{ path: change.path, oid: change.before.oid }])).get(change.before.oid)!),
-      after: async () => (change.kind === "removed" ? nothing : ((await this.contentNow(change.path)) ?? nothing)),
+      before: async () => (change.before === null ? NOTHING : (await this.fromRepository([{ path: change.path, oid: change.before.oid }])).get(change.before.oid)!),
+      after: async () => (change.kind === "removed" ? NOTHING : ((await this.contentNow(change.path)) ?? NOTHING)),
       actions: [
         {
           text: change.kind === "new" ? "Revert: remove the file" : change.kind === "removed" ? "Revert: bring the file back" : "Revert the whole file",
@@ -809,7 +817,6 @@ export default class PiecemealGitPlugin extends Plugin {
    * @param leave called before the file is opened, so that what covers it can make way
    */
   openSyncDiff(path: string, version: Version, what: string, leave: () => void): void {
-    const nothing = new Uint8Array(0);
     const { before, after } = version;
     const read = async (): Promise<{ before: Uint8Array; after: Uint8Array }> => {
       let now: Uint8Array | null = null;
@@ -828,8 +835,8 @@ export default class PiecemealGitPlugin extends Plugin {
       }
       const got = wanted.length === 0 ? new Map<string, Uint8Array>() : await this.fromRepository(wanted);
       return {
-        before: before === null ? nothing : got.get(before.oid)!,
-        after: after === null ? nothing : (now ?? got.get(after.oid)!),
+        before: before === null ? NOTHING : got.get(before.oid)!,
+        after: after === null ? NOTHING : (now ?? got.get(after.oid)!),
       };
     };
     /** The two, read once for both of the questions of the dialog */
@@ -980,7 +987,6 @@ export default class PiecemealGitPlugin extends Plugin {
    */
   openCopyDiff(copy: TFile, original: string): void {
     const theirs = this.app.vault.getAbstractFileByPath(original);
-    const nothing = new Uint8Array(0);
     new DiffModal(this.app, {
       title: original,
       what: "The version of the repository, and the copy beside it.",
@@ -988,7 +994,7 @@ export default class PiecemealGitPlugin extends Plugin {
       waiting: "Reading the two…",
       beforeSize: theirs instanceof TFile ? theirs.stat.size : null,
       afterSize: copy.stat.size,
-      before: async () => (theirs instanceof TFile ? new Uint8Array(await this.app.vault.readBinary(theirs)) : nothing),
+      before: async () => (theirs instanceof TFile ? new Uint8Array(await this.app.vault.readBinary(theirs)) : NOTHING),
       after: async () => new Uint8Array(await this.app.vault.readBinary(copy)),
       // The dialog closes when one of these is done, so each says what it did
       actions: [
@@ -1079,7 +1085,6 @@ export default class PiecemealGitPlugin extends Plugin {
     const { path, theirs } = conflict;
     const isLink = theirs.mode === MODE_LINK || (await this.linkNow(path)) !== null;
     const file = this.app.vault.getAbstractFileByPath(path);
-    const nothing = new Uint8Array(0);
     new DiffModal(this.app, {
       title: path,
       what: `Changed on both sides: the version of the repository, and yours.${isLink ? OF_A_LINK : ""}`,
@@ -1090,7 +1095,7 @@ export default class PiecemealGitPlugin extends Plugin {
       beforeSize: conflict.theirsSize,
       afterSize: file instanceof TFile ? file.stat.size : null,
       before: async () => (await this.fromRepository([{ path, oid: theirs.oid }])).get(theirs.oid)!,
-      after: async () => (await this.contentNow(path)) ?? nothing,
+      after: async () => (await this.contentNow(path)) ?? NOTHING,
       actions: [
         {
           text: "Keep the repository's",
