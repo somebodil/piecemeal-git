@@ -274,6 +274,9 @@ describe("a repository that holds some of its files encrypted", () => {
         await assert.rejects(tight(w), /holds the text as it is/);
         pull(b);
       }
+      // The other one gets its key only now, and has made the same change
+      const last = await late.sync();
+      assert.deepEqual([last.locked, last.conflicts, late.read("s-x.md"), late.read("s-y.md")], [[], [], `${TEXT}from the phone\n`, TEXT]);
       assert.deepEqual([await b.read("a.md"), await b.read("new.md"), await b.read("s-x.md"), await b.read("s-y.md")], ["a from the phone\n", "new on the phone\n", `${TEXT}from the phone\n`, TEXT]);
       assert.equal(there(w, "rev-list --max-parents=0 main").trim().split("\n").length, 1);
     });
@@ -305,6 +308,42 @@ describe("a repository that holds some of its files encrypted", () => {
       const now = text.replace("seven", mine ? SECRET : "seven").replace("site", theirs ? `site ${SECRET}` : "site");
       assert.deepEqual([p.read("s-x.md"), await w.b.read("s-x.md")], [now, now], changed);
       assert.deepEqual([(await p.sync()).uploaded, (await localChanges(p.options())).changes], [[], []]);
+    }
+  });
+
+  it("waits with a note that it has had since before it was encrypted, until it is given the key", async () => {
+    for (const changed of ["neither", "phone", "computer", "both"]) {
+      const text = TEXT.replace(SECRET, "before");
+      const w = await world({ "a.md": "a\n", "s-x.md": text });
+      const p = newPhone(w);
+      const without = { sealKey: undefined };
+      await p.sync(without);
+      const [mine, theirs] = [["phone", "both"].includes(changed), ["computer", "both"].includes(changed)];
+      if (mine) {
+        p.write("s-x.md", text.replace("seven", SECRET));
+      }
+      p.write("s-new.md", `${SECRET} of the phone\n`);
+      p.write("a.md", "a of the phone\n");
+      unlock(w.b);
+      await w.b.write(".gitattributes", RULES);
+      await w.b.write("s-x.md", theirs ? text.replace("site", `site ${SECRET}`) : text);
+      await w.b.write("b.md", "b\n");
+      w.b.git("add", "--renormalize", ".");
+      send(w.b, "sealed from here on");
+
+      const held = p.read("s-x.md");
+      for (let i = 0; i < 2; i++) {
+        const { locked, conflicts, damaged, uploaded } = await p.sync(without);
+        assert.deepEqual([locked.sort(), conflicts, damaged, uploaded], [["s-new.md", "s-x.md"], [], [], i === 0 ? ["a.md"] : []], changed);
+        assert.deepEqual([p.read("s-x.md"), p.read("b.md")], [held, "b\n"], changed);
+        await tight(w);
+      }
+
+      const then = await p.sync();
+      assert.deepEqual([then.locked, then.conflicts, then.damaged], [[], [], []], changed);
+      await tight(w);
+      const now = text.replace("seven", mine ? SECRET : "seven").replace("site", theirs ? `site ${SECRET}` : "site");
+      assert.deepEqual([p.read("s-x.md"), await w.b.read("s-x.md"), await w.b.read("s-new.md")], [now, now, `${SECRET} of the phone\n`], changed);
     }
   });
 
