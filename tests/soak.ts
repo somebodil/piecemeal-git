@@ -11,6 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect, type Socket } from "node:net";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { filters, KEYS } from "./crypt.ts";
 import { NO_SETTINGS, QUIET_GIT } from "./env.ts";
 import { TestServer } from "./server.ts";
@@ -19,7 +20,7 @@ const seconds = Number(process.argv[2] ?? 60);
 const seed = Number(process.argv[3] ?? Date.now() % 1_000_000);
 /** With "sealed", the notes of one folder are encrypted in the repository. */
 const isSealed = process.argv[4] === "sealed";
-const HERE = path.dirname(new URL(import.meta.url).pathname);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 let state = seed;
 const random = (): number => {
