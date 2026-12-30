@@ -220,6 +220,25 @@ export function withGit(given: Settings, git: GitSettings | null): Settings {
   };
 }
 
+/**
+ * Says which of the two ways to sync is taken on a computer, and why.
+ * @param version the one of the git program, if there is one
+ */
+export function wayText(byGit: boolean, git: GitSettings | null, version: readonly number[] | undefined): string {
+  if (byGit) {
+    return `With git ${version?.join(".") ?? ""} on this computer, in the git repository that this vault is, on its branch${git?.branch === undefined ? "" : ` ${git.branch}`}. What you do with git and what the plugin does are one history, and git has nothing left to say after a sync.`;
+  }
+  const why =
+    git === null
+      ? "This vault is not a git repository"
+      : git.address === undefined
+        ? "The git repository that this vault is follows no other one"
+        : version === undefined
+          ? "This vault is a git repository, but there is no git on this computer, or one older than 2.25"
+          : "The address below is not the one of the git repository that this vault is";
+  return `By the plugin itself, as on a phone. ${why}.${git === null ? "" : " Its git does not learn of what is synced: to git, what comes looks like changes of yours."}`;
+}
+
 /** True for a sync that a person should see before it does anything. */
 export function worthAsking(plan: Plan): boolean {
   // Someone picked with git what the next commit is to hold, and the sync would send the rest too

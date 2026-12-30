@@ -4,7 +4,7 @@ import { sshAddress } from "../git/own.ts";
 import { mayWrite } from "../git/protocol.ts";
 import type PiecemealGitPlugin from "../main.ts";
 import { type Settings } from "./stored.ts";
-import { explain, gitAddress, httpsAddress, sameAddress, withGit } from "./words.ts";
+import { explain, gitAddress, httpsAddress, sameAddress, wayText, withGit } from "./words.ts";
 
 /** A row of the settings: what it is called, which of the settings it holds, and where it is shown if not everywhere. */
 type Row = { name: string; desc?: string; only?: "phone" | "computer" } & (
@@ -153,6 +153,7 @@ export class SettingsTab extends PluginSettingTab {
     this.asked = true;
     const { plugin } = this;
     await plugin.readGit();
+    this.redrawIfChanged();
     // Asked with a token and another address given too, which a person may take away again
     const way = plugin.gitWay();
     try {
@@ -164,6 +165,10 @@ export class SettingsTab extends PluginSettingTab {
       this.gitMayWrite = false;
       console.debug("piecemeal-git: git on this computer may not write to the repository", error);
     }
+    this.redrawIfChanged();
+  }
+
+  private redrawIfChanged(): void {
     // Closed in the meantime: they are drawn anew when they are opened
     if (this.asked && this.drawnWith !== this.known()) {
       this.redraw();
@@ -172,7 +177,7 @@ export class SettingsTab extends PluginSettingTab {
 
   /** What the rows are made from, apart from the settings */
   private known(): string {
-    return JSON.stringify([this.plugin.git, this.plugin.program?.version, this.gitMayWrite]);
+    return JSON.stringify([this.plugin.gitAsked, this.plugin.git, this.plugin.program?.version, this.gitMayWrite]);
   }
 
   override hide(): void {
@@ -195,24 +200,6 @@ export class SettingsTab extends PluginSettingTab {
     return this.gitMayWrite && config.tokenSecret === "" && sameAddress(used.url, gitAddress(git));
   }
 
-  /** Says which of the two ways to sync is taken on this computer, and why. */
-  private wayText(): string {
-    const { plugin } = this;
-    const { git, program } = plugin;
-    if (plugin.byGit) {
-      return `With git ${program?.version.join(".") ?? ""} on this computer, in the git repository that this vault is, on its branch${git?.branch === undefined ? "" : ` ${git.branch}`}. What you do with git and what the plugin does are one history, and git has nothing left to say after a sync.`;
-    }
-    const why =
-      git === null
-        ? "This vault is not a git repository"
-        : git.address === undefined
-          ? "The git repository that this vault is follows no other one"
-          : program === null
-            ? "This vault is a git repository, but there is no git on this computer, or one older than 2.25"
-            : "The address below is not the one of the git repository that this vault is";
-    return `By the plugin itself, as on a phone. ${why}.${git === null ? "" : " Its git does not learn of what is synced: to git, what comes looks like changes of yours."}`;
-  }
-
   /** True while a row for something secret is of no use here. */
   private withoutSecret(key: "tokenSecret" | "sealSecret"): boolean {
     return key === "tokenSecret" ? this.withoutToken() : this.plugin.byGit;
@@ -222,7 +209,8 @@ export class SettingsTab extends PluginSettingTab {
   private descOf(row: Row): string | undefined {
     const { config, used, git } = this.plugin;
     if (row.key === "way") {
-      return this.wayText();
+      const { byGit, gitAsked, program } = this.plugin;
+      return gitAsked ? wayText(byGit, git, program?.version) : "Looking for git on this computer…";
     }
     if (row.key === "trimNotes" && this.plugin.byGit) {
       return `${row.desc ?? ""} Not used on this computer: git does the sync here, and sends every file as it is.`;

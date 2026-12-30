@@ -116,6 +116,36 @@ const PARTS: Record<string, () => Promise<void>> = {
     await page.screenshot(path.join(work, "settings.png")).catch(() => undefined);
     await page.run(`app.setting.close();`);
   },
+  /** The start on a computer where git takes long to answer, with the panel on the screen */
+  async slow() {
+    if (!byGit) {
+      return;
+    }
+    await vault.write("here.md", "not sent yet\n");
+    await sleep(700);
+    const { early, late, panel } = await page.run<{ early: string; late: string; panel: string }>(`
+      const way = () => [...document.querySelectorAll(".setting-item")].find((el) => el.querySelector(".setting-item-name")?.textContent === "How this vault is synced")?.querySelector(".setting-item-description")?.textContent ?? "";
+      await plugin.openPanel(); await sleep(500);
+      const { gitProgram } = plugin.computer;
+      let answer; const answered = new Promise((resolve) => { answer = resolve; });
+      plugin.computer.gitProgram = async () => { await answered; return gitProgram(); };
+      Object.assign(plugin, { git: null, program: null, gitAsked: false, looked: false, stale: true, changes: null });
+      plugin.config.onStart = false;
+      const begun = plugin.begin(); await sleep(300);
+      plugin.shown();
+      app.setting.open(); app.setting.openTabById("${ID}"); await sleep(1500);
+      const early = way();
+      answer(); await begun; await sleep(4000);
+      const late = way();
+      app.setting.close();
+      plugin.computer.gitProgram = gitProgram;
+      return { early, late, panel: document.querySelector(".piecemeal-git-view").innerText };`);
+    check("while git is asked the settings say so", early.startsWith("Looking for git "), early);
+    check("and then how the vault is synced", late.startsWith("With git "), late);
+    check("the panel shows what changed, also where it was open before git answered", panel.includes("here.md"), panel);
+    await sync();
+    await agree("slow");
+  },
   async both() {
     await vault.write("new.md", "from the vault\n");
     await vault.write("folder/새 노트.md", "여기\n");

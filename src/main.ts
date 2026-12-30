@@ -83,6 +83,8 @@ export default class PiecemealGitPlugin extends Plugin {
   private windows: Promise<Windows> | null = null;
   /** The git program of this computer. Null where there is none, and where the vault is no git repository. */
   program: GitProgram | null = null;
+  /** False until git on this computer was asked for the first time. It is not known before that which of the two ways to sync is taken. */
+  gitAsked = false;
   /** How the last sync went, or null if there has been none */
   last: Last | null = null;
   /** What the last sync did, file by file. Known until Obsidian closes. */
@@ -226,6 +228,8 @@ export default class PiecemealGitPlugin extends Plugin {
   private async begin(): Promise<void> {
     await this.readGit();
     await this.loadConflicts();
+    // A panel that was on the screen from the start waits for this
+    this.lookSoon();
     if (this.config.onStart) {
       await this.sync(true);
     }
@@ -240,6 +244,7 @@ export default class PiecemealGitPlugin extends Plugin {
       // What was read before holds on
       console.error("piecemeal-git: the settings of git could not be read", error);
     }
+    this.gitAsked = true;
   }
 
   /** The settings that count: what a person gave, and what git says where nothing was given. */
@@ -661,7 +666,7 @@ export default class PiecemealGitPlugin extends Plugin {
    * looked at, and looks again by itself when it ends.
    */
   async look(): Promise<void> {
-    if (this.running || this.looking || !this.hasRepository) {
+    if (this.running || this.looking || !this.gitAsked || !this.hasRepository) {
       return;
     }
     this.looking = true;

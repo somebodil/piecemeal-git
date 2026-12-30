@@ -4,7 +4,7 @@ import { type GitSettings } from "../git/config.ts";
 import { RemoteError } from "../git/protocol.ts";
 import { emptyResult, type Plan, type SyncResult } from "../git/sync.ts";
 import { DEFAULTS, type Settings } from "./stored.ts";
-import { ago, concerns, explain, files, gitAddress, headline, httpsAddress, list, notes, progressText, restart, sameAddress, withGit, worthAsking } from "./words.ts";
+import { ago, concerns, explain, files, gitAddress, headline, httpsAddress, list, notes, progressText, restart, sameAddress, wayText, withGit, worthAsking } from "./words.ts";
 
 describe("the words of the plugin", () => {
   it("says how long ago a sync was", () => {
@@ -118,6 +118,15 @@ describe("the words of the plugin", () => {
     assert.equal(sameAddress("https://github.com/you/vault", "https://github.com/You/vault"), false);
     assert.equal(sameAddress("work:you/vault.git", "work:you/vault"), true);
     assert.equal(withGit({ ...DEFAULTS, url: "https://github.com/you/vault" }, { address: "git@github.com:you/vault.git", branch: "notes" }).branch, "notes");
+  });
+
+  it("says how the vault is synced on a computer, and why", () => {
+    const git: GitSettings = { address: "git@github.com:you/vault.git", branch: "notes" };
+    assert.match(wayText(true, git, [2, 54, 0]), /^With git 2\.54\.0 on this computer, .* on its branch notes\./);
+    assert.match(wayText(false, null, undefined), /This vault is not a git repository\.$/);
+    assert.match(wayText(false, { branch: "main" }, [2, 54, 0]), /follows no other one\. Its git does not learn/);
+    assert.match(wayText(false, git, undefined), /there is no git on this computer, or one older than 2\.25\. Its git/);
+    assert.match(wayText(false, git, [2, 54, 0]), /The address below is not the one of the git repository/);
   });
 
   it("asks where a part of the changes is staged, and tells how much has come", () => {
