@@ -1,7 +1,7 @@
 {
   "id": "piecemeal-git",
   "name": "piecemeal-git",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "minAppVersion": "1.12.3",
   "description": "Sync a vault with a git repository. On a computer it uses the git that is there, on a phone it needs none and works in small pieces.",
   "author": "somebodil",
