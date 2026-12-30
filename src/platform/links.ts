@@ -1,6 +1,5 @@
 import type * as NodeFs from "node:fs/promises";
-import { type FileStat, folderOf, type Fs, type Links } from "../git/fs.ts";
-import { PART } from "../git/sync.ts";
+import { type FileStat, folderOf, type Fs, type Links, PART } from "../git/fs.ts";
 
 type Node = Pick<typeof NodeFs, "lstat" | "mkdir" | "readdir" | "readlink" | "rename" | "rmdir" | "symlink" | "unlink" | "writeFile">;
 

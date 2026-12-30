@@ -1,8 +1,8 @@
 import { decode, encode } from "./bytes.ts";
-import { type Fs } from "./fs.ts";
+import { type Fs, PART } from "./fs.ts";
 import { type Http, type HttpResponse } from "./http.ts";
 import { Sha1 } from "./sha1.ts";
-import { type LargeFile, PART } from "./sync.ts";
+import { type LargeFile } from "./sync.ts";
 
 /**
  * What GitHub offers beside the git protocol, and what makes two things

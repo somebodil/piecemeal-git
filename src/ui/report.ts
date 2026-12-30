@@ -66,6 +66,11 @@ export class Report {
     }
   }
 
+  /** The first of the buttons for two versions: what they differ in is what a choice between them is made by. */
+  private compare(choice: HTMLElement, open: () => void): void {
+    new ButtonComponent(choice).setButtonText("Compare").setCta().onClick(open);
+  }
+
   /**
    * A path of what the last sync did. Pressed, it shows what the sync changed
    * in the file. A copy that is still there shows how it differs from the
@@ -148,13 +153,7 @@ export class Report {
       const box = el.createDiv({ cls: "piecemeal-git-copy" });
       this.path(box.createDiv(), conflict.path);
       const choice = box.createDiv({ cls: "piecemeal-git-buttons" });
-      // What the two differ in comes first: it is what a choice between them is made by
-      new ButtonComponent(choice)
-        .setButtonText("Compare")
-        .setCta()
-        .onClick(() => {
-          void plugin.openConflict(conflict);
-        });
+      this.compare(choice, () => void plugin.openConflict(conflict));
       new ButtonComponent(choice).setButtonText("Keep the repository's").onClick(async () => {
         await plugin.settle(conflict.path, "theirs");
       });
@@ -358,13 +357,7 @@ export class Report {
         mine.createSpan({ text: "The copy: ", cls: "piecemeal-git-label" });
         this.path(mine, copy.path);
         const choice = box.createDiv({ cls: "piecemeal-git-buttons" });
-        // What the two differ in comes first: it is what a choice between them is made by
-        new ButtonComponent(choice)
-          .setButtonText("Compare")
-          .setCta()
-          .onClick(() => {
-            plugin.openCopyDiff(copy, original);
-          });
+        this.compare(choice, () => plugin.openCopyDiff(copy, original));
         new ButtonComponent(choice).setButtonText("Keep the repository's").onClick(async () => {
           await plugin.dropCopy(copy);
         });

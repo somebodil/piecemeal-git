@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { Computer } from "../../tests/computer.ts";
 import { isGit } from "../../tests/server.ts";
-import { agree, commit, LINES, send, server, world, type World } from "../../tests/world.ts";
+import { agree, commit, LINES, send, server, unborn, world, type World } from "../../tests/world.ts";
 import { type Plan } from "./sync.ts";
 
 test("what cannot be gone on from stops the sync and leaves all as it is", async () => {
@@ -82,11 +82,7 @@ test("a repository with nothing in it gets what the vault holds, with or without
   for (const committed of [false, true]) {
     const name = `empty-${committed}`;
     server.createRepo(name);
-    const a = new Computer(path.join(server.root, `${name}-a`));
-    mkdirSync(a.dir);
-    a.git("init", "-q");
-    a.git("symbolic-ref", "HEAD", "refs/heads/main");
-    a.git("remote", "add", "origin", path.join(server.root, `${name}.git`));
+    const a = unborn(name, `${name}-a`);
     const w: World = { name, url: "", a, b: a, sync: async (more) => (await a.repository(more)).sync() };
     assert.equal((await w.sync()).commit, null);
     await a.write("a.md", "a\n");
@@ -103,11 +99,7 @@ test("a repository with nothing in it gets what the vault holds, with or without
 
 test("a vault without a commit meets a repository with files: the repository is right, and what gives way can be had back", async () => {
   const w = await world({ "a.md": "theirs\n", "b.md": "b\n", ".gitignore": "ignored.md\n", "ignored.md": "tracked all the same\n" });
-  const a = new Computer(path.join(server.root, `${w.name}-new`));
-  mkdirSync(a.dir);
-  a.git("init", "-q");
-  a.git("symbolic-ref", "HEAD", "refs/heads/main");
-  a.git("remote", "add", "origin", path.join(server.root, `${w.name}.git`));
+  const a = unborn(w.name, `${w.name}-new`);
   await a.write("a.md", "mine\n");
   await a.write("only here.md", "here\n");
   await a.write("ignored.md", "mine too\n");

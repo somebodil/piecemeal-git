@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { type Computer } from "../../tests/computer.ts";
 import { isGit } from "../../tests/server.ts";
-import { agree, commit, isBlind, LINES, send, server, started, there, world, type World } from "../../tests/world.ts";
+import { agree, commit, discarding, isBlind, LINES, send, server, started, there, world, type World } from "../../tests/world.ts";
 import { type RepositoryOptions } from "./repository.ts";
 
 const isWindows = process.platform === "win32";
@@ -26,18 +26,10 @@ function whileSending(who: Computer, line: string): void {
 
 /** The files of a vault in which a file is written again right after it went to the trash */
 function writtenAgain(who: Computer, text: string): RepositoryOptions["fs"] {
-  const { fs } = who;
-  return {
-    links: fs.links,
-    read: (p) => fs.read(p),
-    write: (p, data) => fs.write(p, data),
-    remove: (p) => fs.remove(p),
-    removeDir: (p) => fs.removeDir(p),
-    discard: async (p) => {
-      await fs.discard!(p);
-      await who.write(p, text);
-    },
-  };
+  return discarding(who, async (p) => {
+    await who.fs.discard!(p);
+    await who.write(p, text);
+  });
 }
 
 test("a merge that the person begins while files are written is left to them, and takes nothing back", async () => {

@@ -1,5 +1,5 @@
 // Devices that change one repository at random, for as long as wanted, and nothing may get lost:
-//   node tests/soak.ts [seconds] [seed] [sealed]
+//   node tests/soak.ts [seconds] [seed] [sealed]     "sealed" needs git 2.41 or later
 //
 // Two computers whose vaults are git repositories, one whose vault is none, a phone, and a person
 // who works with git alone. Links come and go, and what is outside of the vaults stays as it is.
@@ -38,6 +38,8 @@ const server = new TestServer();
 await server.start();
 const name = "soak";
 const direct = server.createRepo(name);
+/** What commits of the server changed. Encrypted files are shown as they are where `.gitattributes` says so, which git reads from a commit since 2.41. */
+const history = (...which: string[]): string => server.git(`${name}.git`, ...(isSealed ? ["--attr-source=main"] : []), "log", "-p", ...which);
 
 /** Between the devices and the server: cuts connections off now and then */
 let cutting = 0;
@@ -241,7 +243,7 @@ async function sync(device: Device, { kill, meanwhile }: { kill?: number; meanwh
       // Which of them were in that file is not known here
       const now = new Set(device.notes().flatMap((file) => wordsOf(device.read(file))));
       // The version that gave way can have come while the sync ran
-      const theirs = wordsOf(server.git(`${name}.git`, "--attr-source=main", "log", "-p", "-m", "main", "--", ...settled.map((file) => `:(literal)${file}`)));
+      const theirs = wordsOf(history("-m", "main", "--", ...settled.map((file) => `:(literal)${file}`)));
       theirs.filter((word) => !now.has(word)).forEach((word) => released.add(word));
     }
   }
@@ -432,7 +434,7 @@ async function check(round: number): Promise<void> {
   assert.deepEqual([readFileSync(path.join(OUT, "secret.md"), "utf8"), readFileSync(path.join(OUT, "b/note 2.md"), "utf8")], [SECRET, SECRET]);
   assert.doesNotMatch(server.git(`${name}.git`, "cat-file", "--batch-all-objects", "--batch"), /not for anybody else/);
   // The person at the terminal goes to another branch now and then. What is synced there is on that branch.
-  wordsOf(server.git(`${name}.git`, "--attr-source=main", "log", "-p", "--branches", "--not", "main")).forEach((word) => there.add(word));
+  wordsOf(history("--branches", "--not", "main")).forEach((word) => there.add(word));
   const lost = [...written].filter((word) => !there.has(word) && !released.has(word));
   assert.deepEqual(lost, [], `lost in round ${round}`);
   count("checked");

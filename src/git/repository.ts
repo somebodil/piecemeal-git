@@ -1,7 +1,7 @@
 import { decode, encode } from "./bytes.ts";
 import { followed } from "./config.ts";
 import { type Disk, type Seen } from "./disk.ts";
-import { folderOf, foldersOf, type Fs, join } from "./fs.ts";
+import { folderOf, foldersOf, type Fs, join, PART } from "./fs.ts";
 import { type Git, GitError, isAtLeast, parseEntries, parseStatus, type Status } from "./git.ts";
 import { escapePattern, mergeIgnore, takeOver } from "./ignore.ts";
 import { merge3 } from "./merge.ts";
@@ -23,7 +23,6 @@ import {
   isFile,
   type LocalChange,
   type LocalChanges,
-  PART,
   type Plan,
   removeEmptied,
   same,

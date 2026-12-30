@@ -314,7 +314,7 @@ try {
       await page.run(READY);
     }
   }
-  check("a large file of the computer is left out on the device", (left?.tooLargeThere.length ?? 0) + 0 <= 1 && (await read("from the computer.bin")) === null, left);
+  check("a large file of the computer is left out on the device", (left?.tooLargeThere.length ?? 0) <= 1 && (await read("from the computer.bin")) === null, left);
   await page.run(`await app.vault.adapter.writeBinary("from the device.bin", new Uint8Array(${25 * MB}).fill(7).buffer);`);
   await sleep(500);
   const listed = await onPhone();

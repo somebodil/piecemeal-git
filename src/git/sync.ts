@@ -1,7 +1,7 @@
 import { decode, encode } from "./bytes.ts";
-import { type FileStat, folderOf, foldersOf, type Fs, join } from "./fs.ts";
+import { type FileStat, foldersOf, type Fs, join } from "./fs.ts";
 import { type Http } from "./http.ts";
-import { addToBlock, mergeIgnore, takeOver, type Verdict, verdict } from "./ignore.ts";
+import { addToBlock, mergeIgnore, takeOver } from "./ignore.ts";
 import { isText, merge3 } from "./merge.ts";
 import {
   canBeTarget,
@@ -24,7 +24,7 @@ import { capabilities, fetchPack, lsRefs, objectSizes, push, RejectedError, type
 import { type Refused, type Sent, stillRefused, TooLargeError, turnedAway } from "./refused.ts";
 import { ATTRIBUTES, attributesOf, isSealed, readKey, SealError, Seals, strayCopy } from "./seal.ts";
 import { ObjectStore } from "./store.ts";
-import { isNote, trimNote } from "./trim.ts";
+import { type Looked, SMALL_BYTES, VaultView } from "./vault.ts";
 import { type Apart } from "./zlib.ts";
 
 /** A file of the remote that is too large to come in one response. */
@@ -286,7 +286,8 @@ export interface Version {
   afterSize: number | null;
 }
 
-interface State {
+/** What a device keeps of the last sync. */
+export interface State {
   version: 1;
   url: string;
   branch: string;
@@ -364,62 +365,6 @@ const ATTEMPTS = 3;
 const SIZE_ATTEMPTS = 12;
 /** How long a sync waits before it starts over the first time. The second time it waits twice as long. */
 const RETRY_WAIT_MS = 1500;
-
-/**
- * How many things the files of the vault are asked at once. On a phone each
- * answer takes its time whatever is asked, and the answers do not wait for
- * one another.
- */
-const AT_ONCE = 8;
-
-/** A file up to this size is read while others are read. A larger one is read alone, so that not much is held at a time. */
-const SMALL_BYTES = 256 * 1024;
-
-/** Lets a few jobs run at once, and the others wait for their turn. */
-class Gate {
-  private free: number;
-  private readonly waiting: (() => void)[] = [];
-
-  constructor(atOnce: number) {
-    this.free = atOnce;
-  }
-
-  async run<T>(job: () => Promise<T>): Promise<T> {
-    if (this.free > 0) {
-      this.free--;
-    } else {
-      // Whoever is done hands its turn on, so the count stays as it is
-      await new Promise<void>((resolve) => this.waiting.push(resolve));
-    }
-    try {
-      return await job();
-    } finally {
-      const next = this.waiting.shift();
-      if (next === undefined) {
-        this.free++;
-      } else {
-        next();
-      }
-    }
-  }
-}
-
-/** What a look at the vault finds. */
-interface Looked {
-  /** The text of the `.gitignore` at the top, or "" if there is none */
-  gitignore: string;
-  /** The paths of the files that the sync is about */
-  found: string[];
-  seen: Set<string>;
-  /** The size and time of each of them that is there */
-  scanned: Map<string, FileStat>;
-}
-
-/** What a file is called while it comes in pieces. One that a stopped sync left behind is no file of the vault. */
-export const PART = ".piecemeal-part";
-
-/** A path that has `.git` as one of its names, in whatever case, as git itself looks for it */
-const DOT_GIT = /(?:^|\/)\.git(?:\/|$)/i;
 
 /** Endings of names of files that are text, and with that mostly small */
 const TEXT_KINDS = new Set(["md", "txt", "json", "canvas", "base", "css", "js", "ts", "yaml", "yml", "csv", "html", "xml", "svg", ""]);
@@ -694,9 +639,57 @@ export interface LocalChanges {
  * vault only. The remote is not asked, and nothing is written.
  */
 export async function localChanges(options: SyncOptions): Promise<LocalChanges> {
-  const local: LocalChanges = { synced: false, changes: [] };
-  await attemptSync(options, emptyResult(), local);
-  return local;
+  const seals = new Seals(options.sealKey === undefined ? null : await readKey(options.sealKey));
+  const vault = new VaultView(options, seals);
+  const { state, text, lost } = await lastAgreed(options);
+  if (text === null || lost) {
+    return { synced: false, changes: [] };
+  }
+  const agreed = new Map(Object.entries(state.tree));
+  vault.noteSpelling(agreed.keys());
+  const looked = await vault.look(new Map(), agreed, state);
+  await vault.loadSeals();
+  trustAsBefore(seals, state);
+  // What is encrypted and cannot be read here is not looked into
+  const found = looked.found.filter((path) => !seals.isLocked(path));
+  const { seen, scanned } = looked;
+  const changed = new Map<string, LocalChange>();
+  /** Files that are not as they were by their size or time, and have to be read to know */
+  const unread: string[] = [];
+  for (const path of found) {
+    const stat = scanned.get(path);
+    if (stat === undefined) {
+      continue;
+    }
+    const before = agreed.get(path);
+    if (before === undefined) {
+      changed.set(path, { path, kind: "new", before: null, beforeSize: null, size: stat.size });
+    } else if (asNoted(state, path, stat, options.maxFileBytes)) {
+      // As it was
+    } else if (stat.size > options.maxFileBytes) {
+      // Too large to read: another size or time is all that tells
+      changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: stat.size });
+    } else {
+      unread.push(path);
+    }
+  }
+  const read = async (path: string): Promise<void> => {
+    const before = agreed.get(path)!;
+    const cutOff = state.taking?.[path]?.oid;
+    const now = await vault.readHere(path, [before.oid, cutOff]);
+    // What a sync that was cut off put there is how the remote has the file, and no change of this device
+    if (now !== null && now.oid !== before.oid && now.oid !== cutOff) {
+      changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: now.raw.length });
+    }
+  };
+  await vault.readAll(unread, scanned, read);
+  for (const [path, before] of agreed) {
+    // What is tracked but not in the vault on purpose is not gone
+    if (!seen.has(path) && state.absent[path] !== true && inVault(before) && !vault.excluded(path, false) && !seals.isLocked(path)) {
+      changed.set(path, { path, kind: "removed", before, beforeSize: state.stat[path]?.size ?? null, size: null });
+    }
+  }
+  return { synced: true, changes: [...changed.values()].sort(byPath) };
 }
 
 /** The links of this side that have the name of a file, or of a folder with files, of what was agreed on. */
@@ -772,6 +765,12 @@ async function sealsFor({ fs, sealKey }: SyncOptions, paths: Iterable<string>): 
   const seals = new Seals(sealKey === undefined ? null : await readKey(sealKey));
   await seals.load(fs, attributesOf(paths));
   return seals;
+}
+
+/** Takes for what is encrypted, and for the key, what the last sync knew of them. Good for what is done without the remote. */
+function trustAsBefore(seals: Seals, state: State): void {
+  seals.fits = state.sealKey !== undefined && state.sealKey === seals.key?.id;
+  seals.kept = new Map(Object.entries(state.sealed ?? {}));
 }
 
 /** What the vault would hold for versions of files that the remote has, by their ids. It may not give all of them. */
@@ -885,6 +884,37 @@ function parseState(text: string): State | null {
   }
   const state = parsed as State;
   return { ...state, stat: state.stat ?? {}, absent: state.absent ?? {} };
+}
+
+/** What is noted of a vault that was never synced. */
+function unsynced(url: string): State {
+  return { version: 1, url, branch: "", commit: null, tree: {}, stat: {}, absent: {} };
+}
+
+/**
+ * What a sync goes on from.
+ *
+ * @returns `text` is the file that it was read from, or null if there is none,
+ *   and `lost` is true if there was a sync before, and what it agreed on is lost
+ */
+async function lastAgreed({ fs, remote, storeDir, log }: SyncOptions): Promise<{ state: State; text: string | null; lost: boolean }> {
+  const saved = await fs.read(`${storeDir}/state.json`);
+  if (saved === null) {
+    return { state: unsynced(remote.url), text: null, lost: false };
+  }
+  const text = decode(saved);
+  const parsed = parseState(text);
+  if (parsed === null) {
+    // The vault joins the remote anew: nothing is removed on either side. A file that differs
+    // may hold what this device changed since, so it is a conflict, for a person to resolve.
+    log?.("what was agreed on last time cannot be read: the vault joins the remote anew");
+    return { state: unsynced(remote.url), text, lost: true };
+  }
+  if (parsed.url !== remote.url) {
+    throw new Error(`This vault was synced with ${parsed.url}. To sync it with another repository, remove the folder ${storeDir} first.`);
+  }
+  // A sync that joined the remote anew stopped at a conflict: the next one goes on joining it
+  return { state: { ...unsynced(remote.url), ...parsed }, text, lost: parsed.rejoin === true };
 }
 
 /** What was agreed on last time, or null where there is nothing that can be read. */
@@ -1050,377 +1080,30 @@ export function emptyResult(): SyncResult {
 }
 
 /** @param local if given, the changes of the vault since the last sync are put into it, and that is all that is done */
-async function attemptSync(options: SyncOptions, result: SyncResult, local?: LocalChanges): Promise<void> {
+async function attemptSync(options: SyncOptions, result: SyncResult): Promise<void> {
   const { fs, http, remote } = options;
   const log = options.log ?? (() => undefined);
   const now = (options.now ?? (() => new Date()))();
-  if (local === undefined) {
-    await options.flush?.();
-  }
+  await options.flush?.();
   const store = new ObjectStore(fs, options.storeDir);
   const statePath = `${options.storeDir}/state.json`;
-  const excluded = (path: string, isDir: boolean): boolean =>
-    path === options.storeDir ||
-    path.startsWith(`${options.storeDir}/`) ||
-    // At the top of the vault or in any folder of it: what git keeps there is not a part of what
-    // it tracks, and no server takes a commit with such a name in it
-    DOT_GIT.test(path) ||
-    path.endsWith(PART) ||
-    (options.exclude?.(path, isDir) ?? false);
   /** True if what this device changed in a file gives way. Not in a `.gitignore` that this sync itself wrote into. */
   const drops = (path: string): boolean =>
     options.dropLocal?.(path) === true && !(path === ".gitignore" && result.tooLargeIgnored.length > 0);
-
-  // --- How the vault spells its names ----------------------------------------
-  // Most phones and computers take "a.md" and "A.md" for the same file, and git
-  // does not. So a file is in the vault only if the vault spells every name of
-  // its path as the path does, and what the remote has under another spelling
-  // of a name of the vault cannot be put beside it.
-  //
-  // Some devices also keep "é" as "e" and an accent, and "한" as its three
-  // parts, whatever the name was written as. There a name of the vault is the
-  // name that the repository has for it, and a new one has its letters in one
-  // piece, so that a name does not change by going through such a device.
-  /** How the repository spells a path or a folder, by the path with its letters in one piece */
-  const spelling = new Map<string, string>();
-  const noteSpelling = (paths: Iterable<string>): void => {
-    if (options.composeNames !== true) {
-      return;
-    }
-    for (const path of paths) {
-      for (let at = path; at !== ""; at = folderOf(at)) {
-        const composed = at.normalize("NFC");
-        if (!spelling.has(composed)) {
-          spelling.set(composed, at);
-        }
-      }
-    }
-  };
-  /** The name of something in a folder of the vault, as the sync calls it */
-  const named = (dir: string, name: string): string => {
-    if (options.composeNames !== true) {
-      return name;
-    }
-    const known = spelling.get(join(dir, name).normalize("NFC"));
-    return known !== undefined && folderOf(known) === dir ? known.slice(dir === "" ? 0 : dir.length + 1) : name.normalize("NFC");
-  };
-  const gate = new Gate(AT_ONCE);
-  /** Reads small files a few at once, and then each large one alone. */
-  const readAll = async (paths: string[], stats: Map<string, FileStat>, read: (path: string) => Promise<void>): Promise<void> => {
-    const isSmall = (path: string): boolean => stats.get(path)!.size <= SMALL_BYTES;
-    await Promise.all(paths.filter(isSmall).map((path) => gate.run(() => read(path))));
-    for (const path of paths.filter((path) => !isSmall(path))) {
-      await read(path);
-    }
-  };
-  const listings = new Map<string, { files: Set<string>; dirs: Set<string> }>();
-  /** The folders that are asked about or were, so that each is asked once also when two ask at the same time */
-  const listingJobs = new Map<string, Promise<{ files: Set<string>; dirs: Set<string> }>>();
-  const listing = (dir: string): Promise<{ files: Set<string>; dirs: Set<string> }> => {
-    let job = listingJobs.get(dir);
-    if (job === undefined) {
-      job = gate
-        .run(() => fs.list(dir))
-        .then(({ files, dirs }) => {
-          const listed = { files: new Set(files.map((name) => named(dir, name))), dirs: new Set(dirs.map((name) => named(dir, name))) };
-          listings.set(dir, listed);
-          return listed;
-        });
-      listingJobs.set(dir, job);
-    }
-    return job;
-  };
-  /** Notes that the sync made a file, and with it the folders above it. */
-  const noteWritten = (path: string): void => {
-    const names = path.split("/");
-    let dir = "";
-    names.forEach((name, i) => {
-      const listed = listings.get(dir);
-      if (listed !== undefined) {
-        (i === names.length - 1 ? listed.files : listed.dirs).add(name);
-      }
-      dir = join(dir, name);
-    });
-  };
-  /** True if the vault holds a file or a folder of the path, but under another spelling. */
-  const spelledOtherwise = async (path: string): Promise<boolean> => {
-    const names = path.split("/");
-    let dir = "";
-    for (let i = 0; i < names.length; i++) {
-      const isLast = i === names.length - 1;
-      const listed = await listing(dir);
-      const next = join(dir, names[i]);
-      if (!(isLast ? listed.files : listed.dirs).has(names[i])) {
-        // Not there under this spelling. If the file system finds it all the same, it is there under another.
-        return isLast ? (await fs.stat(next)) !== null : await fs.isDir(next);
-      }
-      dir = next;
-    }
-    return false;
-  };
-
-  /** Where a link points, as the repository keeps it, or null for what is not a link or cannot be told from a file. */
-  const linkAt = async (path: string): Promise<Uint8Array | null> => {
-    const target = (await fs.links?.read(path)) ?? null;
-    return target === null ? null : encode(target);
-  };
-
-  /**
-   * What is encrypted in the repository. The rules are read once it is known
-   * which files the sync is about, and no file of the vault is read before.
-   */
   const seals = new Seals(options.sealKey === undefined ? null : await readKey(options.sealKey));
-  /** The ids of contents that are encrypted, as far as this sync read or made them, with the names of their keys */
-  const sealedIds = new Map<string, string>();
-  const noteSealed = (path: string, oid: string): void => {
-    const name = seals.keyNameOf(path);
-    if (name !== null) {
-      sealedIds.set(oid, name);
-    }
-  };
-  /**
-   * Files that the vault holds encrypted, as the repository does: up to 0.13
-   * they came so. Nobody can have written anything into them, so the version
-   * of the remote takes their place, as it is.
-   */
-  const asInRepository = new Set<string>();
+  const vault = new VaultView(options, seals);
+
+  // --- What was agreed on last time -----------------------------------------
+  const last = await lastAgreed(options);
+  let { state } = last;
+  const { lost } = last;
+  /** The file of last time as it is, to see afterwards whether there is anything new to write into it */
+  let savedText = last.text;
   /** Notes that the key is the one of the repository, or that it is not known to be */
   const trust = (fits: boolean): void => {
     seals.fits = fits;
     state.sealKey = fits ? seals.key?.id : undefined;
   };
-  /** What the last sync knew of it. Good for what is done without the remote. */
-  const trustAsBefore = (): void => {
-    seals.fits = state.sealKey !== undefined && state.sealKey === seals.key?.id;
-    seals.kept = new Map(Object.entries(state.sealed ?? {}));
-  };
-
-  /**
-   * What a file of the vault holds as the sync takes it, from what was read
-   * of it: a note that holds none of the versions in `known` is a change of
-   * this device, and is taken as it is sent, trimmed (`trimNotes`). `data` is
-   * what the repository is to hold, `oid` the id of that, and `text` the same
-   * before it is encrypted. Not for a link: what is read of it is where it points.
-   */
-  const asSent = async (path: string, raw: Uint8Array, known: (string | undefined)[]): Promise<{ text: Uint8Array; data: Uint8Array; oid: string }> => {
-    const isRaw = isSealed(raw) && seals.keyNameOf(path) !== null;
-    if (isRaw) {
-      asInRepository.add(path);
-    }
-    const taken = async (text: Uint8Array): Promise<{ text: Uint8Array; data: Uint8Array; oid: string }> => {
-      const data = isRaw ? text : await seals.close(path, text);
-      const oid = await objectId({ type: "blob", data });
-      noteSealed(path, oid);
-      return { text, data, oid };
-    };
-    const whole = await taken(raw);
-    if (options.trimNotes !== true || !isNote(path) || isRaw || known.includes(whole.oid)) {
-      return whole;
-    }
-    const trimmed = trimNote(raw);
-    return trimmed === null ? whole : taken(trimmed);
-  };
-
-  /**
-   * Reads a file of the vault as the sync takes it: a link as where it
-   * points, anything else as `asSent` takes it. `raw` is what was read, and
-   * `data` with `oid` is what is sent. Null for a file that is gone.
-   */
-  const readHere = async (
-    path: string,
-    known: (string | undefined)[],
-  ): Promise<{ raw: Uint8Array; data: Uint8Array; oid: string; link: boolean } | null> => {
-    const link = await linkAt(path);
-    if (link !== null) {
-      return { raw: link, data: link, oid: await objectId({ type: "blob", data: link }), link: true };
-    }
-    const raw = await fs.read(path);
-    return raw === null ? null : { raw, link: false, ...(await asSent(path, raw, known)) };
-  };
-
-  /** Reads what the `.gitattributes` say that a look at the vault found */
-  const loadSeals = (): Promise<void> => seals.load(fs, [...listings].filter(([, { files }]) => files.has(ATTRIBUTES)).map(([dir]) => join(dir, ATTRIBUTES)));
-
-  /** The `.gitignore` files that have a say in a folder, the one of the vault first */
-  type Level = { dir: string; decide: Verdict };
-  const ignored = (levels: Level[], path: string, isDir: boolean): boolean => {
-    // As in git, the file of the innermost folder that says something decides
-    for (let i = levels.length - 1; i >= 0; i--) {
-      const { dir, decide } = levels[i];
-      const said = decide(dir === "" ? path : path.slice(dir.length + 1), isDir);
-      if (said !== undefined) {
-        return said;
-      }
-    }
-    return false;
-  };
-  /**
-   * Finds the files of the vault that the sync is about, and the size and
-   * time of each. The folders are asked a few at once. Of the remote this
-   * needs nothing but the rules that come from it, so it can start before
-   * the remote has answered.
-   * @param rules the text of each `.gitignore` that counts in place of the one of the vault, by its path
-   * @param base what was agreed on, and `known` what was noted of the files then
-   */
-  const look = async (rules: Map<string, string>, base: Map<string, Entry>, known: State): Promise<Looked> => {
-    /** Git does not go where a `.gitignore` points that is a link. Without what it says, files would be sent that nobody meant to send. */
-    const rulesOf = async (path: string): Promise<Uint8Array | null> => {
-      if ((await gate.run(() => linkAt(path))) !== null) {
-        throw new Error(`${path} is a link, which git does not follow, so it is not known what is to be left out. Nothing was synced. Put a file in its place.`);
-      }
-      return gate.run(() => fs.read(path));
-    };
-    const gitignore = rules.get(".gitignore") ?? decode((await rulesOf(".gitignore")) ?? new Uint8Array(0));
-    // A folder that is ignored is not gone into, so nothing inside it is brought back
-    const walk = async (dir: string, above: Level[]): Promise<string[]> => {
-      const listed = await listing(dir);
-      let levels = above;
-      if (dir !== "") {
-        const at = join(dir, ".gitignore");
-        let own = rules.get(at);
-        if (own === undefined && listed.files.has(".gitignore")) {
-          const data = await rulesOf(at);
-          own = data === null ? undefined : decode(data);
-        }
-        if (own !== undefined) {
-          levels = [...above, { dir, decide: verdict(own) }];
-        }
-      }
-      const files: string[] = [];
-      for (const name of listed.files) {
-        const path = join(dir, name);
-        if (!excluded(path, false) && (base.has(path) || !ignored(levels, path, false))) {
-          files.push(path);
-        }
-      }
-      const inside: Promise<string[]>[] = [];
-      for (const name of listed.dirs) {
-        const path = join(dir, name);
-        if (!excluded(path, true) && !ignored(levels, path, true)) {
-          inside.push(walk(path, levels));
-        }
-      }
-      // In the order of the folders, whichever of them answered first
-      return files.concat(...(await Promise.all(inside)));
-    };
-    const found = await walk("", [{ dir: "", decide: verdict(gitignore) }]);
-    const seen = new Set(found);
-    // A file that is tracked stays tracked when its folder is ignored later.
-    // One that got another spelling here is a file with another name now.
-    const unseen = [...base.keys()].filter((path) => !seen.has(path) && !excluded(path, false));
-    const still = await Promise.all(unseen.map((path) => gate.run(() => fs.stat(path))));
-    /** What the disk said a moment ago, so that it is not asked again */
-    const asked = new Map<string, FileStat>();
-    for (let i = 0; i < unseen.length; i++) {
-      const stat = still[i];
-      if (stat !== null && !(await spelledOtherwise(unseen[i]))) {
-        found.push(unseen[i]);
-        seen.add(unseen[i]);
-        asked.set(unseen[i], stat);
-      }
-    }
-    const sizes = await Promise.all(
-      found.map(async (path) => {
-        const before = known.stat[path];
-        // Where the app has the size and time of its files in mind, a file that is as it was costs no look at the disk
-        if (fs.quickStat !== undefined && before !== undefined && base.has(path) && known.racy?.[path] !== true) {
-          const inMind = await fs.quickStat(path);
-          if (inMind !== null && inMind.size === before.size && inMind.mtime === before.mtime) {
-            return before;
-          }
-        }
-        return asked.get(path) ?? gate.run(() => fs.stat(path));
-      }),
-    );
-    const scanned = new Map<string, FileStat>();
-    found.forEach((path, i) => {
-      const stat = sizes[i];
-      if (stat !== null) {
-        scanned.set(path, stat);
-      }
-    });
-    return { gitignore, found, seen, scanned };
-  };
-
-  // --- What was agreed on last time -----------------------------------------
-  const unsynced = (): State => ({ version: 1, url: remote.url, branch: "", commit: null, tree: {}, stat: {}, absent: {} });
-  let state = unsynced();
-  const saved = await fs.read(statePath);
-  /** True if there was a sync before, and what it agreed on is lost */
-  let lost = false;
-  /** The file of last time as it is, to see afterwards whether there is anything new to write into it */
-  let savedText = saved === null ? null : decode(saved);
-  if (savedText !== null) {
-    const parsed = parseState(savedText);
-    if (parsed === null) {
-      // The vault joins the remote anew: nothing is removed on either side. A file that differs
-      // may hold what this device changed since, so it is a conflict, for a person to resolve.
-      lost = true;
-      log("what was agreed on last time cannot be read: the vault joins the remote anew");
-    } else {
-      if (parsed.url !== remote.url) {
-        throw new Error(
-          `This vault was synced with ${parsed.url}. To sync it with another repository, remove the folder ${options.storeDir} first.`,
-        );
-      }
-      state = { ...state, ...parsed };
-      // A sync that joined the remote anew stopped at a conflict: the next one goes on joining it
-      lost = state.rejoin === true;
-    }
-  }
-
-  if (local !== undefined) {
-    if (saved === null || lost) {
-      return;
-    }
-    local.synced = true;
-    const agreed = new Map(Object.entries(state.tree));
-    noteSpelling(agreed.keys());
-    const looked = await look(new Map(), agreed, state);
-    await loadSeals();
-    trustAsBefore();
-    // What is encrypted and cannot be read here is not looked into
-    const found = looked.found.filter((path) => !seals.isLocked(path));
-    const { seen, scanned } = looked;
-    const changed = new Map<string, LocalChange>();
-    /** Files that are not as they were by their size or time, and have to be read to know */
-    const unread: string[] = [];
-    for (const path of found) {
-      const stat = scanned.get(path);
-      if (stat === undefined) {
-        continue;
-      }
-      const before = agreed.get(path);
-      if (before === undefined) {
-        changed.set(path, { path, kind: "new", before: null, beforeSize: null, size: stat.size });
-      } else if (asNoted(state, path, stat, options.maxFileBytes)) {
-        // As it was
-      } else if (stat.size > options.maxFileBytes) {
-        // Too large to read: another size or time is all that tells
-        changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: stat.size });
-      } else {
-        unread.push(path);
-      }
-    }
-    const read = async (path: string): Promise<void> => {
-      const before = agreed.get(path)!;
-      const cutOff = state.taking?.[path]?.oid;
-      const now = await readHere(path, [before.oid, cutOff]);
-      // What a sync that was cut off put there is how the remote has the file, and no change of this device
-      if (now !== null && now.oid !== before.oid && now.oid !== cutOff) {
-        changed.set(path, { path, kind: "changed", before, beforeSize: state.stat[path]?.size ?? null, size: now.raw.length });
-      }
-    };
-    await readAll(unread, scanned, read);
-    for (const [path, before] of agreed) {
-      // What is tracked but not in the vault on purpose is not gone
-      if (!seen.has(path) && state.absent[path] !== true && inVault(before) && !excluded(path, false) && !seals.isLocked(path)) {
-        changed.set(path, { path, kind: "removed", before, beforeSize: state.stat[path]?.size ?? null, size: null });
-      }
-    }
-    local.changes = [...changed.values()].sort(byPath);
-    return;
-  }
 
   // --- Files that wait for a person ------------------------------------------
   // While a file that both sides changed waits for a person to say what it is
@@ -1433,7 +1116,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   if (state.conflicts !== undefined) {
     const still: Record<string, Waiting> = {};
     await seals.load(fs, attributesOf(Object.keys(state.conflicts)));
-    trustAsBefore();
+    trustAsBefore(seals, state);
     for (const [path, theirs] of Object.entries(state.conflicts)) {
       if (drops(path)) {
         // Waits for nobody: it is to hold the version of the remote
@@ -1442,7 +1125,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const before = state.tree[path]?.oid;
       const size = (await fs.stat(path))?.size;
       // Too large to read and see what it holds: it waits until a person says so
-      const now = size === undefined || size > options.maxFileBytes || seals.isLocked(path) ? null : await readHere(path, [theirs.oid, before]);
+      const now = size === undefined || size > options.maxFileBytes || seals.isLocked(path) ? null : await vault.readHere(path, [theirs.oid, before]);
       if (size !== undefined && now === null) {
         still[path] = theirs;
         continue;
@@ -1479,7 +1162,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   const sendBytes = Math.min(maxFileBytes, (refused?.size ?? Infinity) - 1);
   if (leaveLarge && state.commit !== null && state.joining !== true && !drops(".gitignore")) {
     const over = await takeOver(fs, async (path) => {
-      const size = drops(path) || excluded(path, false) ? undefined : (await fs.stat(path))?.size;
+      const size = drops(path) || vault.excluded(path, false) ? undefined : (await fs.stat(path))?.size;
       return size !== undefined && size <= sendBytes;
     });
     if (over > 0) {
@@ -1493,7 +1176,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   // The look at the vault starts now and goes on while the remote answers: the two do not wait for
   // each other. Not where names are read as the remote spells them, which is not known yet.
   const stateAtFirst = state;
-  const early = options.composeNames === true ? null : look(new Map(), new Map(Object.entries(state.tree)), state);
+  const early = options.composeNames === true ? null : vault.look(new Map(), new Map(Object.entries(state.tree)), state);
   // If the sync stops before it asks for what this found, a failure of it is nobody's to hear
   early?.catch(() => undefined);
   const refs = await lsRefs(http, remote);
@@ -1518,7 +1201,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       // any more: held against a remote with nothing in it, it would say that every file was removed
       // there. So it is forgotten, and the vault is sent as a branch that starts anew.
       log(`the remote has no branch ${branch} any more: it starts anew from what the vault holds`);
-      state = { ...unsynced(), refused };
+      state = { ...unsynced(remote.url), refused };
     }
   }
   if (tip === null && options.dropLocal !== undefined) {
@@ -1533,7 +1216,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
    * What the vault holds then was not made from what the remote holds, so a
    * file that differs gives way to the one of the remote.
    */
-  const first = !lost && (saved === null || state.commit === null || state.joining === true);
+  const first = !lost && (savedText === null || state.commit === null || state.joining === true);
 
   const fetchCommit = async (oid: string, have: string | null): Promise<void> => {
     const pack = await fetchPack(http, remote, {
@@ -1602,8 +1285,8 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
   }
 
   // --- What the vault holds now ---------------------------------------------
-  noteSpelling(base.keys());
-  noteSpelling(there.keys());
+  vault.noteSpelling(base.keys());
+  vault.noteSpelling(there.keys());
   // A `.gitignore` of the remote that this sync is about to put into the vault
   // counts in this sync already, as it would after a pull with git. Without
   // that, a vault that meets a repository for the first time would send what
@@ -1619,7 +1302,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const wants = new Map<string, string[]>();
     for (const [path, t] of there) {
       const name = path.slice(path.lastIndexOf("/") + 1);
-      if ((name !== ".gitignore" && name !== ATTRIBUTES) || !isFile(t) || excluded(path, false)) {
+      if ((name !== ".gitignore" && name !== ATTRIBUTES) || !isFile(t) || vault.excluded(path, false)) {
         continue;
       }
       const b = base.get(path);
@@ -1709,7 +1392,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       trust(false);
       return;
     }
-    const sealed = [...there].filter(([path, entry]) => isFile(entry) && !excluded(path, false) && seals.keyNameOf(path) === key.name);
+    const sealed = [...there].filter(([path, entry]) => isFile(entry) && !vault.excluded(path, false) && seals.keyNameOf(path) === key.name);
     const isNews = ([path, entry]: [string, Entry]): boolean => !same(entry, base.get(path));
     if (seals.fits && !sealed.some(isNews)) {
       return;
@@ -1792,10 +1475,10 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       looked = await early;
     } else {
       await early?.catch(() => undefined);
-      looked = await look(rulesToCome, base, state);
+      looked = await vault.look(rulesToCome, base, state);
     }
-    await loadSeals();
-    trustAsBefore();
+    await vault.loadSeals();
+    trustAsBefore(seals, state);
     for (const [path, text] of rulesToCome) {
       if (path.endsWith(ATTRIBUTES)) {
         seals.add(path, text, besideOurs.has(path));
@@ -1862,7 +1545,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     } else if (tooLarge.length > 0) {
       gitignore = addToBlock(gitignore, tooLarge);
       await fs.write(".gitignore", encode(gitignore));
-      noteWritten(".gitignore");
+      vault.noteWritten(".gitignore");
       addedToTheirs = rulesToCome.has(".gitignore");
       result.tooLargeIgnored = tooLarge;
       if (!seen.has(".gitignore")) {
@@ -1883,7 +1566,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     const held = new Map<string, Entry | null>();
     const read = async (path: string): Promise<void> => {
       const agreed = base.get(path);
-      const now = await readHere(path, knownOf(path));
+      const now = await vault.readHere(path, knownOf(path));
       if (now === null) {
         held.set(path, null);
         return;
@@ -1907,7 +1590,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       const stat = scanned.get(path);
       return stat !== undefined && !skip.has(path) && !moved.has(path) && stat.size <= sendBytes && !asItWas(path, stat);
     });
-    await readAll(unread, scanned, read);
+    await vault.readAll(unread, scanned, read);
 
     for (const path of found) {
       if (skip.has(path)) {
@@ -2045,7 +1728,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
     return seen.size !== stat.size || seen.mtime !== stat.mtime;
   };
   for (const path of paths) {
-    if (excluded(path, false)) {
+    if (vault.excluded(path, false)) {
       // Never synced: whatever the remote has under this name stays there, and is not taken
       continue;
     }
@@ -2082,7 +1765,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       h = t;
       here.set(path, t);
     }
-    if (asInRepository.has(path) && t !== undefined && isFile(t)) {
+    if (vault.asInRepository.has(path) && t !== undefined && isFile(t)) {
       downloads.push({ path, entry: t });
       if (!same(h, t) && !same(h, b)) {
         replaced.add(path);
@@ -2210,7 +1893,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         continue;
       }
       // What this device made of it, as it is sent
-      const { text: ours, oid } = await asSent(text.path, raw, knownOf(text.path));
+      const { text: ours, oid } = await vault.asSent(text.path, raw, knownOf(text.path));
       if (oid === text.h.oid) {
         ready.push({ text, raw, ours });
       } else {
@@ -2250,7 +1933,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
         } else if (made === null) {
           conflicts.set(path, there.get(path)!);
         } else {
-          mergedIds.set(path, [here.get(path)!.oid, (await asSent(path, made.both, knownOf(path))).oid]);
+          mergedIds.set(path, [here.get(path)!.oid, (await vault.asSent(path, made.both, knownOf(path))).oid]);
           const size = made.raw.length + made.both.length;
           const fits = held + size <= options.batchBytes;
           held += fits ? size : 0;
@@ -2461,7 +2144,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
       next.sealKey = state.sealKey;
     }
     for (const [path, entry] of agreed) {
-      const name = sealedIds.get(entry.oid) ?? (same(entry, state.tree[path]) ? state.sealed?.[path] : undefined);
+      const name = vault.sealedIds.get(entry.oid) ?? (same(entry, state.tree[path]) ? state.sealed?.[path] : undefined);
       if (name !== undefined) {
         (next.sealed ??= {})[path] = name;
       }
@@ -2517,7 +2200,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           sent.push({ path, entry: known, stat });
           continue;
         }
-        const now = stat === null ? null : await readHere(path, knownOf(path));
+        const now = stat === null ? null : await vault.readHere(path, knownOf(path));
         if (stat === null || now === null || now.raw.length > sendBytes) {
           result.busy.push(path);
           continue;
@@ -2698,7 +2381,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
           }
         }
         if (written) {
-          noteWritten(path);
+          vault.noteWritten(path);
         }
         return written;
       };
@@ -2708,7 +2391,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
        * without being in the vault, and the remote keeps it.
        */
       const clashes = async (path: string, entry: Entry): Promise<boolean> => {
-        if (!(await spelledOtherwise(path))) {
+        if (!(await vault.spelledOtherwise(path))) {
           return false;
         }
         // Told when it is news: not for a file that was left out for its name before
@@ -2879,7 +2562,7 @@ async function attemptSync(options: SyncOptions, result: SyncResult, local?: Loc
               continue;
             }
             if (isSealed(data)) {
-              noteSealed(from ?? path, oid);
+              vault.noteSealed(from ?? path, oid);
             }
             // Another file of this sync may have taken the name under another spelling
             if (await clashes(path, entry)) {

@@ -4,14 +4,12 @@ import { writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { test } from "node:test";
-import { type Computer } from "../../tests/computer.ts";
 import { NO_SETTINGS } from "../../tests/env.ts";
-import { agree, commit, LINES, send, started, there, world } from "../../tests/world.ts";
+import { agree, commit, discarding, LINES, send, started, there, world } from "../../tests/world.ts";
 import { diskOf } from "../platform/disk.ts";
 import { runner } from "../platform/run.ts";
 import { type Disk } from "./disk.ts";
 import { Git } from "./git.ts";
-import { type RepositoryOptions } from "./repository.ts";
 
 function stop(): never {
   throw Object.assign(new Error("stopped"), { code: "EIO" });
@@ -25,18 +23,6 @@ const noPlace: Disk = {
   move: async (from, to) => (from.includes("/stage/") ? stop() : real.move(from, to)),
   moveNew: async (from, to) => (from.includes("/stage/") ? stop() : real.moveNew(from, to)),
 };
-
-/** The files of a vault, with another way to put one into the trash */
-function discarding({ fs }: Computer, discard: (path: string) => Promise<void>): RepositoryOptions["fs"] {
-  return {
-    links: fs.links,
-    read: (p) => fs.read(p),
-    write: (p, data) => fs.write(p, data),
-    remove: (p) => fs.remove(p),
-    removeDir: (p) => fs.removeDir(p),
-    discard,
-  };
-}
 
 test("what gives way in a first sync goes to the trash, also by the sync after one that did not get to it", async () => {
   const w = await started({ "0.md": "0\n", "a.md": "theirs\n" });

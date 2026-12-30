@@ -19,7 +19,7 @@ export function droppedPaths(list: string): (path: string) => boolean {
       const source = entry.replace(/^\\?\//, "").normalize("NFC") || ".*";
       try {
         // Strict ("u"), so that what a comma cut in two, as in `a{1,3}`, is an error and not read as something else
-        void new RegExp(source, "u");
+        new RegExp(source, "u");
         return new RegExp(`^(?:${source})$`, "u");
       } catch {
         throw new Error(`"${entry}" is not a regular expression. A comma separates two paths; write \\x2C for one that belongs to a path.`);

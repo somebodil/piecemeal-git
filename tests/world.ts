@@ -47,14 +47,32 @@ export async function world(files: Record<string, string | Buffer> = { "a.md": L
   return { name, url, a, b, sync: async (more, env) => (await a.repository(more, env)).sync() };
 }
 
-/** The same, but `a` is a vault with a repository of its own that holds no commit yet. */
+/** A vault whose repository holds no commit yet, and has one of the server for its remote */
+export function unborn(name: string, into: string): Computer {
+  const computer = new Computer(path.join(server.root, into));
+  mkdirSync(computer.dir);
+  computer.git("init", "-q");
+  computer.git("symbolic-ref", "HEAD", "refs/heads/main");
+  computer.git("remote", "add", "origin", path.join(server.root, `${name}.git`));
+  return computer;
+}
+
+/** The files of a vault, with another way to put one into the trash */
+export function discarding({ fs }: Computer, discard: (path: string) => Promise<void>): RepositoryOptions["fs"] {
+  return {
+    links: fs.links,
+    read: (p) => fs.read(p),
+    write: (p, data) => fs.write(p, data),
+    remove: (p) => fs.remove(p),
+    removeDir: (p) => fs.removeDir(p),
+    discard,
+  };
+}
+
+/** The same as `world`, but `a` is a vault with a repository of its own that holds no commit yet. */
 export async function started(files: Record<string, string>): Promise<World> {
   const w = await world(files);
-  const a = new Computer(path.join(server.root, `${w.name}-new`));
-  mkdirSync(a.dir);
-  a.git("init", "-q");
-  a.git("symbolic-ref", "HEAD", "refs/heads/main");
-  a.git("remote", "add", "origin", path.join(server.root, `${w.name}.git`));
+  const a = unborn(w.name, `${w.name}-new`);
   return { ...w, a, sync: async (more, env) => (await a.repository(more, env)).sync() };
 }
 

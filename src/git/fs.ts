@@ -1,3 +1,6 @@
+/** What a file is called while it comes in pieces. One that a stopped sync left behind is no file of the vault. */
+export const PART = ".piecemeal-part";
+
 export interface FileStat {
   size: number;
   /** Milliseconds since 1970 */

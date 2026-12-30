@@ -8,7 +8,6 @@ declare module "pako/lib/zlib/zstream.js" {
     output: Uint8Array | null;
     next_out: number;
     avail_out: number;
-    msg: string;
   }
 }
 
