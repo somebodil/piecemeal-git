@@ -102,14 +102,17 @@ const timed = async <T>(job: () => Promise<T>): Promise<{ result: T; ms: number;
 
 const PARTS: Record<string, () => Promise<void>> = {
   async way() {
+    const start = byGit ? "With git " : "By the plugin itself";
+    // The rows are drawn anew once git was asked, which can take a while on a computer that is at work
     const said = await page.run<string>(`
-      app.setting.open(); let row;
-      for (let i = 0; i < 20 && row === undefined; i++) {
-        app.setting.openTabById("${ID}"); await sleep(700);
-        row = [...document.querySelectorAll(".setting-item")].find((el) => el.querySelector(".setting-item-name")?.textContent === "How this vault is synced");
+      app.setting.open(); let said;
+      for (let i = 0; i < 20 && !said?.startsWith("${start}"); i++) {
+        if (said === undefined) app.setting.openTabById("${ID}");
+        await sleep(700);
+        said = [...document.querySelectorAll(".setting-item")].find((el) => el.querySelector(".setting-item-name")?.textContent === "How this vault is synced")?.querySelector(".setting-item-description")?.textContent;
       }
-      return row?.querySelector(".setting-item-description")?.textContent + "|" + [...document.querySelectorAll(".setting-item-name")].map((el) => el.textContent).join("|");`);
-    check("the settings say how the vault is synced", said.startsWith(byGit ? "With git " : "By the plugin itself") && !said.includes("Largest file"), said);
+      return said + "|" + [...document.querySelectorAll(".setting-item-name")].map((el) => el.textContent).join("|");`);
+    check("the settings say how the vault is synced", said.startsWith(start) && !said.includes("Largest file"), said);
     await page.screenshot(path.join(work, "settings.png")).catch(() => undefined);
     await page.run(`app.setting.close();`);
   },
