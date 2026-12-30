@@ -38,8 +38,8 @@ Where it has run:
 | macOS | Obsidian 1.12.4 and 1.16.2, with git and without |
 | Windows 11 | Obsidian 1.12.4 and 1.16.2, with Git for Windows and without |
 | Linux (Debian 12, on x86-64 and on ARM) | Obsidian 1.12.4 and 1.16.2, with git and without, and 1.12.7 without |
-| Android | the app 1.12.4, 1.15.1 and 1.16.2 on an emulated tablet. A tablet that one holds in a hand ran an earlier version, for a first sync of a real vault |
-| iPhone, iPad | not at all. How they keep the letters of a name was tried on a Mac |
+| Android | the app 1.12.4, 1.15.1 and 1.16.2 on an emulated tablet. A tablet that one holds in a hand ran 0.14.0 with a real vault |
+| iPhone, iPad | not tested. How they keep the letters of a name was tried on a Mac |
 | git | 2.25, 2.29, 2.37, 2.40 and 2.98 on a Mac, 2.39 and 2.54 on Linux, 2.56 on Windows |
 | GitHub | a private repository, over SSH and over HTTPS with a token, with files on both sides of its limit of 100 MB. Four devices, among them a phone that was played from a terminal, synced one after the other and at the same time |
 
@@ -260,7 +260,7 @@ Try it on a copy of a vault first.
 
 ## Not done yet
 
-- It has not run on an iPhone or an iPad, and this version not on an Android device that one holds in a hand.
+- It has not been tested on an iPhone or an iPad.
 - All that the plugin says is in English.
 - What changed in the repository and was not taken yet is not shown before a sync, and neither is what a file held at an earlier sync than the last one.
 - What gives way at a first sync, what another device removed, and what you revert goes where Obsidian puts deleted files. With Obsidian set to delete for good, and for a file that Obsidian puts into no trash, that is nowhere. The trash of Obsidian inside the vault is a hidden folder that is not synced.
@@ -290,7 +290,7 @@ npm run build   # type check, then the main.js of a release
 
 A release is made by a tag with the version of `manifest.json` as its name. GitHub then checks and builds the plugin, attests that `main.js`, `manifest.json` and `styles.css` were built there from this source, and puts them into the release. The directory of Obsidian finds a new release by itself in time, and at once when "Check for new releases" is pressed on the page of the plugin at community.obsidian.md. It then reviews the release.
 
-- `src/git` holds both ways to sync: `sync.ts` with the git protocol and the objects, and `repository.ts` with the git program. It knows nothing about Obsidian and starts no program itself, so its tests run with plain Node.js against a git server on the same machine.
+- `src/git` holds both ways to sync: `sync.ts` with the git protocol and the objects (`vault.ts` is how it sees the vault), and `repository.ts` with the git program. It knows nothing about Obsidian and starts no program itself, so its tests run with plain Node.js against a git server on the same machine.
 - `src/platform` holds how the plugin reads and writes files, links among them, talks to a server, finds and runs programs on a computer, does heavy work beside the app, turns other plugins off and on inside Obsidian, and has windows take turns.
 - `src/main.ts` is the plugin: the commands, the icon, and what it tells you while a sync runs and after it.
 - `src/ui` holds the settings and how they are kept, the dialogs, the panel of the sidebar, the comparison of a file, and the words that the plugin says. `styles.css` is how they look.
