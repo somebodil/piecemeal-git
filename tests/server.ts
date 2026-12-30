@@ -1,9 +1,22 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { QUIET_GIT } from "./env.ts";
+
+/** Windows lets most people make no links, but junctions. */
+export const canLink = ((): boolean => {
+  const dir = mkdtempSync(path.join(tmpdir(), "piecemeal-link-"));
+  try {
+    symlinkSync("a", path.join(dir, "b"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+})();
 
 /** True if the git that runs the tests is of this version of 2 or later. */
 export const isGit = (minor: number): boolean => Number(/ 2\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8" }))?.[1]) >= minor;

@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import { NodeAdapter } from "../../tests/adapter.ts";
 import { Computer } from "../../tests/computer.ts";
+import { canLink } from "../../tests/server.ts";
 import { clone, isBlind, phone, send, server } from "../../tests/world.ts";
 import { ObsidianFs } from "../platform/files.ts";
 import { LinkSafeFs } from "../platform/links.ts";
@@ -35,20 +36,10 @@ interface Vault {
 }
 
 let count = 0;
-/** Windows lets most people make no links, but junctions. A link there is spelled with its own separator. */
-const canLink = await (async () => {
-  const dir = await fsp.mkdtemp(path.join(tmpdir(), "piecemeal-link-"));
-  try {
-    symlinkSync("a", path.join(dir, "b"));
-    return true;
-  } catch {
-    return false;
-  } finally {
-    rmSync(dir, { recursive: true });
-  }
-})();
 const spelled = (target: string): string => target.replaceAll("\\", "/");
 const readLink = (at: string): string => spelled(readlinkSync(at));
+/** A test that makes links of its own */
+const itLinks = canLink ? it : it.skip;
 const SECRET = "not for anybody else\n";
 
 /** Everything in a folder, links as links */
@@ -69,7 +60,7 @@ function all(dir: string): Record<string, string> {
 }
 
 for (const way of ["git", "plugin"] as const) {
-  describe(`links, synced by ${way === "git" ? "git" : "the plugin itself"}`, { skip: !canLink }, () => {
+  describe(`links, synced by ${way === "git" ? "git" : "the plugin itself"}`, () => {
     /** Whatever a test did: what is outside of the vault is as it was, and nobody else has it. */
     async function vault(files: Record<string, string>, work: (v: Vault) => Promise<void>): Promise<void> {
       const name = `l${++count}`;
@@ -137,7 +128,7 @@ for (const way of ["git", "plugin"] as const) {
       assert.deepEqual((await v.changes()).changes, []);
     }
 
-    it("sends every kind of link as a link, and follows none", async () => {
+    itLinks("sends every kind of link as a link, and follows none", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n" }, async (v) => {
         const links: Record<string, string> = {
           file: `${v.out}/secret.md`,
@@ -166,7 +157,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("sends a link that points elsewhere, has another name, or went", async () => {
+    itLinks("sends a link that points elsewhere, has another name, or went", async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         v.link(v.out, "one");
         v.link(`${v.out}/secret.md`, "two.md");
@@ -183,7 +174,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("sends a link in place of a file or a folder, and the other way round", async () => {
+    itLinks("sends a link in place of a file or a folder, and the other way round", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n", "dir/c.md": "c\n" }, async (v) => {
         rmSync(path.join(v.a.dir, "a.md"));
         rmSync(path.join(v.a.dir, "dir"), { recursive: true });
@@ -206,7 +197,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("takes links, and what comes in the place of one, without a step through it", async () => {
+    itLinks("takes links, and what comes in the place of one, without a step through it", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n", "keep.md": "k\n" }, async (v) => {
         const { b } = v;
         // A file and a folder become links there
@@ -248,7 +239,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("removes files beside a link to nowhere, and the folder once it is empty", async () => {
+    itLinks("removes files beside a link to nowhere, and the folder once it is empty", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n", "dir/c.md": "c\n" }, async (v) => {
         v.link("nowhere", "dir/broken");
         await v.sync();
@@ -267,7 +258,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("keeps a link here where the other side has a folder of the name, and writes nothing through it", async () => {
+    itLinks("keeps a link here where the other side has a folder of the name, and writes nothing through it", async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         v.link(v.out, "dir");
         await v.b.write("dir/secret.md", "theirs\n");
@@ -283,7 +274,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("leaves what is behind a link that is not synced, whatever the other side has of the name", async () => {
+    itLinks("leaves what is behind a link that is not synced, whatever the other side has of the name", async () => {
       await vault({ "a.md": "a\n", ".gitignore": "/dir\n" }, async (v) => {
         v.link(v.out, "dir");
         assert.deepEqual((await v.sync()).uploaded, []);
@@ -302,7 +293,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("stops where both sides changed a link, or one made a link of what the other changed", async () => {
+    itLinks("stops where both sides changed a link, or one made a link of what the other changed", async () => {
       await vault({ "a.md": "1\n2\n3\n", "b.md": "b\n", "c.md": "c\n" }, async (v) => {
         const { a, b } = v;
         v.link("a.md", "l");
@@ -334,7 +325,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("takes the same link that both sides made as settled", async () => {
+    itLinks("takes the same link that both sides made as settled", async () => {
       await vault({ "a.md": "a\n", "dir/x.md": "x\n" }, async (v) => {
         for (const who of [v.a, v.b]) {
           rmSync(path.join(who.dir, "dir"), { recursive: true });
@@ -347,7 +338,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("takes changes of links back", async () => {
+    itLinks("takes changes of links back", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n" }, async (v) => {
         v.link(`${v.out}/secret.md`, "l");
         v.link(v.out, "f");
@@ -370,7 +361,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("drops links of this device where it is to drop its changes", async () => {
+    itLinks("drops links of this device where it is to drop its changes", async () => {
       await vault({ "a.md": "a\n", "dir/b.md": "b\n" }, async (v) => {
         const before = await v.here();
         rmSync(path.join(v.a.dir, "a.md"));
@@ -386,7 +377,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("asks before links take the place of what an earlier version sent of what they lead to", async () => {
+    itLinks("asks before links take the place of what an earlier version sent of what they lead to", async () => {
       await vault({ "a.md": "a\n", "l.md": "copy\n", "f/secret.md": "copy\n", "f/deep/inner.md": "copy\n" }, async (v) => {
         // As version 0.12.1 left it: the repository holds copies, and the vault has links
         rmSync(path.join(v.a.dir, "l.md"));
@@ -411,7 +402,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("writes into nothing that a repository means it to: a link, and files behind one of its name", async () => {
+    itLinks("writes into nothing that a repository means it to: a link, and files behind one of its name", async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         // For a disk that takes the two for one, and for one that does not
         const name = path.basename(v.b.dir).slice(0, -2);
@@ -451,7 +442,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("goes by a vault that a link leads to", async () => {
+    itLinks("goes by a vault that a link leads to", async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         const by = `${v.a.dir}-by`;
         symlinkSync(v.a.dir, by);
@@ -467,7 +458,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("has a link as a file that holds where it points, where links cannot be made", async () => {
+    itLinks("has a link as a file that holds where it points, where links cannot be made", async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         symlinkSync("a.md", path.join(v.b.dir, "l"));
         symlinkSync(v.out, path.join(v.b.dir, "f"));
@@ -502,7 +493,7 @@ for (const way of ["git", "plugin"] as const) {
       });
     });
 
-    it("takes a link that no computer can make as a file", { skip: way === "git" }, async () => {
+    itLinks("takes a link that no computer can make as a file", { skip: way === "git" }, async () => {
       await vault({ "a.md": "a\n" }, async (v) => {
         const long = "x".repeat(5000);
         await v.b.write("long", long);

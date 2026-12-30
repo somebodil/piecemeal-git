@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import { Computer } from "../tests/computer.ts";
 import { filters, KEYS } from "../tests/crypt.ts";
-import { TestServer } from "../tests/server.ts";
+import { canLink, TestServer } from "../tests/server.ts";
 import { ID, install, openObsidian, openWindow, type Page, sleep } from "./obsidian.ts";
 
 const [work = "", built = "", program = "", way = "git", port = "9461", ...parts] = process.argv.slice(2);
@@ -358,6 +358,10 @@ const PARTS: Record<string, () => Promise<void>> = {
   },
   /** Links to what is outside of the vault, which the app itself follows */
   async links() {
+    if (!canLink) {
+      console.log("skip links: this computer lets nobody without the right to it make one");
+      return;
+    }
     const out = path.join(work, "outside");
     const secret = "not for anybody else\n";
     mkdirSync(path.join(out, "deep"), { recursive: true });

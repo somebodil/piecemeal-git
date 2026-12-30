@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { filters, KEYS } from "./crypt.ts";
 import { NO_SETTINGS, QUIET_GIT } from "./env.ts";
-import { TestServer } from "./server.ts";
+import { canLink, TestServer } from "./server.ts";
 
 const seconds = Number(process.argv[2] ?? 60);
 const seed = Number(process.argv[3] ?? Date.now() % 1_000_000);
@@ -145,7 +145,7 @@ class Device {
       return;
     }
     rmSync(path.join(this.dir, at), { recursive: true, force: true });
-    if (chance(0.7)) {
+    if (canLink && chance(0.7)) {
       mkdirSync(path.dirname(path.join(this.dir, at)), { recursive: true });
       symlinkSync(pick([OUT, path.join(OUT, "secret.md"), "nowhere", ".", "note 4.md"]), path.join(this.dir, at));
     }

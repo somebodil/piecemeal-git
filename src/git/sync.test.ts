@@ -19,7 +19,7 @@ import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { nodeHttp, NodeFs } from "../../tests/node.ts";
 import { FlakyFs } from "../../tests/flaky-fs.ts";
-import { isGit, TestServer } from "../../tests/server.ts";
+import { canLink, isGit, TestServer } from "../../tests/server.ts";
 import { CaseBlindFs, DecomposingFs } from "../../tests/spelling-fs.ts";
 import { type FileStat, VerifiedFs } from "./fs.ts";
 import { BLOCK_START } from "./ignore.ts";
@@ -2132,7 +2132,7 @@ describe("sync", () => {
       server.git(path.basename(w.url), "cat-file", "blob", `main:${file}`),
     ];
 
-    it("makes a link where the remote has one, and sends a link as one", async () => {
+    it("makes a link where the remote has one, and sends a link as one", { skip: !canLink }, async () => {
       const w = setup({ "note.md": "note\n" });
       w.commitThere({ "to note": { link: "note.md" }, "dir/up": { link: "../note.md" } });
       const result = await w.syncPhone();
@@ -2191,7 +2191,7 @@ describe("sync", () => {
       assert.equal(server.git(path.basename(w.url), "fsck", "--strict"), "");
     });
 
-    it("takes a link that an earlier version left out of the vault", async () => {
+    it("takes a link that an earlier version left out of the vault", { skip: !canLink }, async () => {
       const w = setup({ "note.md": "note\n" });
       w.commitThere({ "to note": { link: "note.md" } });
       await w.syncPhone();
