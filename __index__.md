@@ -6,7 +6,6 @@ type: meta
 
 - 시간 재기: `node tests/bench.ts [노트 수]`, `node --expose-gc tests/diffbench.ts`.
 - 파일을 읽고 쓰고 지우고 올리는 데를 고쳤으면 `npm run check` 말고도: `node tests/soak.ts [초] [씨앗]`을 씨앗 여럿으로, 진짜 Obsidian에서 `e2e/desktop.ts`(git 방식과 플러그인 방식)와 `e2e/android.ts`(에뮬레이터). 시험용 vault로만, 하는 법은 각 파일의 머리말.
-- `src/git`에 Obsidian API를 넣지 않음: 파일·네트워크·다른 플러그인 끄고 켜기는 `src/platform`.
 
 ## 목록
 
